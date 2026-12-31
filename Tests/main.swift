@@ -1,0 +1,84 @@
+import Foundation
+
+var failures = 0
+func check(_ ok: Bool, _ name: String) {
+    print(ok ? "ok   \(name)" : "FAIL \(name)")
+    if !ok { failures += 1 }
+}
+
+// iPhone 18 Proで報告されている対応表: ISO固定にはシャッター固定が必要、3つ同時の固定は不可
+let supported: [Set<ExposureParam>] = [[], [.aperture], [.shutter], [.aperture, .shutter], [.shutter, .iso]]
+func solve(_ d: Set<ExposureParam>, _ p: ExposureParam, _ r: [ExposureParam]) -> Set<ExposureParam>? {
+    ExposureSolver.resolve(desired: d, pinned: p, recency: r) { supported.contains($0) }
+}
+check(solve([.aperture], .aperture, [.aperture]) == [.aperture], "絞り優先")
+check(solve([.aperture, .shutter], .shutter, [.shutter, .aperture]) == [.aperture, .shutter], "絞り+シャッター")
+check(solve([.aperture, .shutter, .iso], .iso, [.iso, .shutter, .aperture]) == [.shutter, .iso], "3つ固定→絞りを解放")
+check(solve([.iso], .iso, [.iso]) == [.shutter, .iso], "ISOだけ→シャッターも固定")
+check(solve([.iso], .shutter, [.shutter, .iso]) == [], "シャッターをオート→全オート")
+
+let f = Scale.apertures(min: 1.48, max: 4, stops: [1.48, 1.8, 2.8, 4])
+check(f.first == 1.48 && f.last == 4 && f.contains(1.8) && f.contains(2.8) && f.count > 20, "F値の目盛り")
+check(abs(Scale.seconds(angle: 180, fps: 24) - 1.0 / 48) < 1e-9, "シャッター角度")
+
+check(DUML.crc8([0x55, 0x0d, 0x04]) == 0x33 && DUML.crc8([0x55, 0x0e, 0x04]) == 0x66, "CRC8")
+let a = DUMLFrame(sender: 4, receiver: 2, sequence: 7, flags: 0, commandSet: 4, command: 5, payload: [1, 0x55, 3])
+let bytes = DUML.encode(a)
+var parser = DUMLParser()
+var got = parser.feed([0x00, 0x55, 0x01] + bytes.prefix(6))
+got += parser.feed(Array(bytes.dropFirst(6)) + bytes)
+check(got == [a, a], "分割フレームの復元")
+var broken = bytes
+broken[12] ^= 1
+check(parser.feed(broken).isEmpty, "壊れたフレームを捨てる")
+check(Array(DUML.speed(yaw: -10, pitch: 5, sequence: 1)[11..<19]) == [0x9C, 0xFF, 0, 0, 50, 0, 0x80, 2], "速度命令")
+// 公開されている正解フレームと1バイトずつ一致すること
+check(DUML.speed(yaw: 30, pitch: 0, sequence: 1)
+      == [0x55, 0x15, 0x04, 0xA9, 0x02, 0x04, 0x01, 0x00, 0x00, 0x04, 0x0C, 0x2C, 0x01, 0, 0, 0, 0, 0x80, 0x02, 0x23, 0xDE],
+      "速度命令が参照フレームと一致")
+check(DUML.speed(yaw: 0, pitch: 0, duration: 1, sequence: 2).suffix(4) == [0x80, 0x01, 0x08, 0xF0], "停止命令が参照フレームと一致")
+
+func wheel(_ v: UInt8, _ n: UInt8) -> DUMLFrame {
+    DUMLFrame(sender: 4, receiver: 2, sequence: 0, flags: 0, commandSet: 4, command: 0x57, payload: [n, 9, v])
+}
+var learner = WheelLearner()
+for n in 0..<10 {
+    learner.add(wheel(0, UInt8(n)), phase: .idle)
+    learner.add(wheel(UInt8(n % 3), UInt8(n + 10)), phase: .tele)
+    learner.add(wheel(255, UInt8(n + 20)), phase: .wide)
+}
+let m = learner.result()
+check(m?.offset == 2 && m?.direction(of: wheel(2, 0)) == 1 && m?.direction(of: wheel(254, 0)) == -1
+      && m?.direction(of: wheel(0, 0)) == nil, "ホイールの学習")
+
+func handle(_ b4: UInt8, _ b5: UInt8 = 0, _ b6: UInt8 = 0) -> DUMLFrame {
+    DUMLFrame(sender: 0x27, receiver: 2, sequence: 0, flags: 0x40, commandSet: 4, command: 0x57, payload: [0, 0, 0, 0, b4, b5, b6, 0])
+}
+check(HandleReport(handle(0x01))?.zoom == nil && HandleReport(handle(0x01, 0x03))?.zoom == .teleHold
+      && HandleReport(handle(0x81, 0x03))?.zoom == .teleRelease && HandleReport(handle(0x81))?.zoom == .teleClick
+      && HandleReport(handle(0x01, 0x18))?.zoom == .wideHold && HandleReport(handle(0x01, 0x1C))?.zoom == .wideRelease
+      && HandleReport(handle(0x01, 0x04))?.zoom == .wideClick, "ズーム操作の読み取り")
+check(HandleReport(handle(0x01, 0, 0x08))?.record == true && HandleReport(handle(0x11))?.trigger == true
+      && HandleReport(handle(0x61))?.triggerGesture == true, "録画ボタンと引き金の読み取り")
+var bits = WheelLearner()
+for _ in 0..<12 { bits.add(handle(0x01), phase: .idle) }
+for _ in 0..<5 { bits.add(handle(0x01, 0x03), phase: .tele); bits.add(handle(0x01, 0x18), phase: .wide) }
+let bm = bits.result()
+check(bm?.direction(of: handle(0x01, 0x03)) == 1 && bm?.direction(of: handle(0x01, 0x18)) == -1
+      && bm?.direction(of: handle(0x01)) == nil, "決まった値で来るホイールの学習")
+
+var away = RunawayGuard()
+var ran = false
+for i in 0..<20 { ran = away.isRunningAway(error: 0.1 + Double(i) * 0.02, moving: true, time: Double(i) * 0.1) || ran }
+check(ran, "被写体から離れ続けたら検知")
+away.reset()
+ran = false
+for i in 0..<20 { ran = away.isRunningAway(error: 0.4 - Double(i) * 0.02, moving: true, time: Double(i) * 0.1) || ran }
+check(!ran, "近づいている間は検知しない")
+
+check((try? CubeLUT(text: "LUT_3D_SIZE 2\n" + String(repeating: "0 0.5 1\n", count: 8)))?.rgba.count == 32, "LUT読み込み")
+check((try? CubeLUT(text: "LUT_3D_SIZE 3\n0 0 0")) == nil, "壊れたLUTを拒否")
+check(TrackingControl.speed(offset: 0.02, zoom: 1) == 0 && TrackingControl.speed(offset: -0.3, zoom: 1) < 0
+      && TrackingControl.speed(offset: 0.5, zoom: 1) == 40, "追尾速度")
+
+exit(failures == 0 ? 0 : 1)

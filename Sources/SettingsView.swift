@@ -1,0 +1,141 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct SettingsView: View {
+    @ObservedObject var camera: Camera
+    @ObservedObject var gimbal: Gimbal
+    @Binding var assist: PreviewRenderer.Assist
+    @Binding var guides: Guides
+    @Binding var speedInAngle: Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var importing = false
+    @State private var lutName: String?
+    @State private var lutError: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                gimbalSection
+                recordSection
+                monitorSection
+                guideSection
+            }
+            .navigationTitle("設定")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完了") { dismiss() } } }
+            .fileImporter(isPresented: $importing, allowedContentTypes: [UTType(filenameExtension: "cube") ?? .data, .data]) { load($0) }
+        }
+    }
+
+    private func pick<T: Hashable>(_ key: WritableKeyPath<RecordSettings, T>) -> Binding<T> {
+        Binding(get: { camera.settings[keyPath: key] }, set: { v in camera.change { $0[keyPath: key] = v } })
+    }
+
+    private var recordSection: some View {
+        Section("収録") {
+            Picker("コーデック", selection: pick(\.codec)) { ForEach(Codec.allCases) { Text($0.rawValue).tag($0) } }
+            Picker("解像度", selection: pick(\.resolution)) { ForEach(Resolution.allCases) { Text($0.rawValue).tag($0) } }
+            Picker("フレームレート", selection: pick(\.rate)) { ForEach(FrameRate.allCases) { Text($0.label).tag($0) } }
+            Picker("色空間", selection: pick(\.color)) { ForEach(ColorMode.allCases) { Text($0.rawValue).tag($0) } }
+            Picker("手ブレ補正", selection: pick(\.stabilization)) { ForEach(Stabilization.allCases) { Text($0.rawValue).tag($0) } }
+            Toggle("シャッターを角度で表示", isOn: $speedInAngle)
+            if let message = camera.message { Text(message).font(.footnote).foregroundStyle(.orange) }
+        }
+        .disabled(camera.isRecording)
+    }
+
+    private var monitorSection: some View {
+        Section {
+            Toggle("ゼブラ（白飛びの警告）", isOn: $assist.zebra)
+            if assist.zebra {
+                Picker("ゼブラの明るさ", selection: $assist.zebraLevel) {
+                    ForEach([0.75, 0.8, 0.85, 0.9, 0.95, 1.0], id: \.self) { Text("\(Int($0 * 100))%").tag($0) }
+                }
+            }
+            Toggle("ピーキング（ピントの強調）", isOn: $assist.peaking)
+            Toggle("フォルスカラー（露出の色分け）", isOn: $assist.falseColor)
+            Toggle("Logを見やすく表示", isOn: $assist.logAssist)
+            Button(lutName.map { "LUT: \($0)" } ?? "LUTを読み込む（.cube）") { importing = true }
+            if lutName != nil { Toggle("LUTを表示に適用", isOn: $assist.lut) }
+            if let lutError { Text(lutError).font(.footnote).foregroundStyle(.orange) }
+            Picker("アナモルフィック", selection: $assist.squeeze) {
+                ForEach([1.0, 1.33, 1.55, 2.0], id: \.self) { Text($0 == 1 ? "なし" : String(format: "%.2f×", $0)).tag($0) }
+            }
+        } header: { Text("モニター") } footer: { Text("表示だけに掛かり、録画した映像は変わりません。") }
+    }
+
+    private var guideSection: some View {
+        Section("ガイド") {
+            Toggle("三分割線", isOn: $guides.thirds)
+            Toggle("中央の十字", isOn: $guides.center)
+            Picker("フレーム枠", selection: $guides.frame) {
+                ForEach(Guides.frames, id: \.0) { Text($0.0).tag($0.1) }
+            }
+        }
+    }
+
+    // MARK: ジンバル
+
+    private var gimbalSection: some View {
+        Section {
+            HStack {
+                Text(statusText)
+                Spacer()
+                switch gimbal.status {
+                case .off, .failed: Button("接続") { gimbal.connect() }
+                case .searching, .connecting: ProgressView()
+                case .connected: Button("切断", role: .destructive) { gimbal.disconnect() }
+                }
+            }
+            if gimbal.status == .connected {
+                LabeledContent("受信", value: "\(gimbal.byteCount)バイト / 解析 \(gimbal.frameCount)件")
+                if let type = gimbal.gimbalType { LabeledContent("機種番号", value: String(format: "0x%02X", type)) }
+                learning
+                Toggle("録画ボタンと引き金を使う", isOn: $gimbal.useButtons)
+                Button("首振りテスト（1秒だけ右へ）") { gimbal.nudge() }.disabled(!gimbal.canSend)
+                Toggle("被写体を追尾", isOn: $gimbal.trackingEnabled).disabled(!gimbal.canSend)
+                Toggle("左右を反転", isOn: $gimbal.invertYaw)
+                Toggle("上下を反転", isOn: $gimbal.invertPitch)
+            }
+            if !gimbal.log.isEmpty {
+                ShareLink("受信ログを共有", item: gimbal.log.joined(separator: "\n"))
+            }
+        } header: { Text("Osmo Mobile 7P") } footer: {
+            Text("DJI Mimoを終了してから接続してください。追尾中は多機能モジュールの追尾をオフにします。両方が動くと首振りがぶつかります。")
+        }
+    }
+
+    @ViewBuilder private var learning: some View {
+        switch gimbal.learnStep {
+        case .none: Button(gimbal.mapping == nil ? "ホイールを覚えさせる" : "ホイールを覚え直す") { gimbal.learn() }
+        case .idle: Text("何も触らずに待ってください…").foregroundStyle(.orange)
+        case .tele: Text("ホイールを望遠側へ回し続けてください").foregroundStyle(.orange)
+        case .wide: Text("ホイールを広角側へ回し続けてください").foregroundStyle(.orange)
+        }
+        if let result = gimbal.learnResult { Text(result).font(.footnote) }
+    }
+
+    private var statusText: String {
+        switch gimbal.status {
+        case .off: return "未接続"
+        case .searching: return "探しています"
+        case .connecting: return "接続しています"
+        case .connected: return "\(gimbal.name) に接続済み"
+        case .failed(let reason): return reason
+        }
+    }
+
+    private func load(_ result: Result<URL, Error>) {
+        guard case .success(let url) = result else { return }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            camera.renderer.setLUT(try CubeLUT(text: String(contentsOf: url, encoding: .utf8)))
+            lutName = url.deletingPathExtension().lastPathComponent
+            lutError = nil
+            assist.lut = true
+        } catch {
+            lutError = "このLUTは読み込めません。3D LUTの.cubeファイルを選んでください"
+        }
+    }
+}

@@ -1,0 +1,304 @@
+import CoreBluetooth
+import Foundation
+
+/// Osmo Mobile 7P とのBluetooth通信。DJI公式の仕様ではない。
+final class Gimbal: NSObject, ObservableObject {
+    enum Status: Equatable { case off, searching, connecting, connected, failed(String) }
+    enum LearnStep: Equatable { case none, idle, tele, wide }
+
+    @Published private(set) var status = Status.off
+    @Published private(set) var name = ""
+    @Published private(set) var frameCount = 0
+    @Published private(set) var byteCount = 0
+    @Published private(set) var mapping: WheelMapping?
+    @Published private(set) var learnStep = LearnStep.none
+    @Published private(set) var learnResult: String?
+    /// 画面の再描画を増やさないよう、変更は通知しない
+    private(set) var log: [String] = []
+    @Published var trackingEnabled = false { didSet { if !trackingEnabled { halt() } } }
+    @Published var invertYaw = UserDefaults.standard.bool(forKey: "invertYaw") { didSet { UserDefaults.standard.set(invertYaw, forKey: "invertYaw") } }
+    @Published var invertPitch = UserDefaults.standard.bool(forKey: "invertPitch") { didSet { UserDefaults.standard.set(invertPitch, forKey: "invertPitch") } }
+
+    @Published private(set) var gimbalType: UInt8?
+    /// 録画ボタンと引き金を使う。Osmo Mobile 7と判明した場合は自動で有効になる。
+    @Published var useButtons = UserDefaults.standard.bool(forKey: "useButtons") { didSet { UserDefaults.standard.set(useButtons, forKey: "useButtons") } }
+    @Published var notice: String?
+
+    var onWheel: ((Int) -> Void)?
+    /// 1=望遠へ動かし続ける、-1=広角へ、0=停止
+    var onZoomDrive: ((Int) -> Void)?
+    var onRecordButton: (() -> Void)?
+    var onTrigger: (() -> Void)?
+    /// 検算の合うデータを受信できたときだけ命令を送る。
+    var canSend: Bool { status == .connected && frameCount > 0 && writer != nil }
+
+    private var central: CBCentralManager?
+    private var peripheral: CBPeripheral?
+    @Published private var writer: CBCharacteristic?
+    private var parser = DUMLParser()
+    private var totals = (bytes: 0, frames: 0)
+    private var lastPublish = Date.distantPast
+    private var learner = WheelLearner()
+    private var sequence: UInt16 = 0
+    private var target: (yaw: Double, pitch: Double) = (0, 0)
+    private var lastTarget = Date.distantPast
+    private var sendTimer: Timer?
+    private var searchTimer: Timer?
+    private var lastHandle: HandleReport?
+    private var triggerBlockedUntil = Date.distantPast
+    private var runaway = RunawayGuard()
+    private static let service = CBUUID(string: "FFF0")
+
+    override init() {
+        super.init()
+        if let d = UserDefaults.standard.data(forKey: "wheel") { mapping = try? JSONDecoder().decode(WheelMapping.self, from: d) }
+    }
+
+    // MARK: 接続
+
+    func connect() {
+        status = .searching
+        if let central {
+            if central.state == .poweredOn { search() }
+        } else {
+            central = CBCentralManager(delegate: self, queue: .main)
+        }
+    }
+
+    func disconnect() {
+        halt()
+        searchTimer?.invalidate()
+        central?.stopScan()
+        if let peripheral { central?.cancelPeripheralConnection(peripheral) }
+        reset()
+        status = .off
+    }
+
+    private func reset() {
+        sendTimer?.invalidate()
+        sendTimer = nil
+        peripheral = nil
+        writer = nil
+        parser = DUMLParser()
+        totals = (0, 0)
+        frameCount = 0
+        byteCount = 0
+        learnStep = .none
+        gimbalType = nil
+        lastHandle = nil
+        onZoomDrive?(0)
+    }
+
+    private func search() {
+        guard let central else { return }
+        // iPhoneの設定で接続済みの場合は検索に出てこない
+        if let known = central.retrieveConnectedPeripherals(withServices: [Self.service]).first { open(known); return }
+        central.scanForPeripherals(withServices: nil)
+        searchTimer?.invalidate()
+        searchTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in
+            guard let self, self.status == .searching else { return }
+            self.central?.stopScan()
+            self.status = .failed("見つかりません。DJI Mimoを完全に終了し、iPhoneの設定のBluetoothで7Pの登録を解除してから、ジンバルの電源を入れ直してください")
+        }
+    }
+
+    private func open(_ p: CBPeripheral) {
+        central?.stopScan()
+        searchTimer?.invalidate()
+        peripheral = p
+        p.delegate = self
+        name = p.name ?? "Osmo Mobile"
+        status = .connecting
+        central?.connect(p)
+    }
+
+    // MARK: ホイールの学習
+
+    func learn() {
+        learner = WheelLearner()
+        learnResult = nil
+        learnStep = .idle
+        advance(after: 3, to: .tele)
+        advance(after: 8, to: .wide)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 13) { [weak self] in
+            guard let self, self.learnStep == .wide else { return }
+            self.learnStep = .none
+            if let found = self.learner.result() {
+                self.mapping = found
+                if let d = try? JSONEncoder().encode(found) { UserDefaults.standard.set(d, forKey: "wheel") }
+                self.learnResult = "ホイールを覚えました。回すとズームします"
+            } else {
+                self.learnResult = self.frameCount == 0
+                    ? "ジンバルからデータが届いていません"
+                    : "ホイールの信号を見つけられませんでした。受信ログを送ってください"
+            }
+        }
+    }
+
+    private func advance(after s: Double, to step: LearnStep) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + s) { [weak self] in
+            guard let self, self.learnStep != .none else { return }
+            self.learnStep = step
+        }
+    }
+
+    private func received(_ data: Data) {
+        totals.bytes += data.count
+        if log.count >= 300 { log.removeFirst(50) }
+        log.append("\(learnStep) " + data.map { String(format: "%02x", $0) }.joined(separator: " "))
+        for f in parser.feed([UInt8](data)) {
+            totals.frames += 1
+            switch learnStep {
+            case .idle: learner.add(f, phase: .idle)
+            case .tele: learner.add(f, phase: .tele)
+            case .wide: learner.add(f, phase: .wide)
+            case .none:
+                if f.commandSet == 0x04, f.command == 0x1C, let type = f.payload.first, type != gimbalType {
+                    gimbalType = type
+                    if type == HandleReport.om7Type { useButtons = true }
+                }
+                if let d = mapping?.direction(of: f) { onWheel?(d) }
+                if useButtons, let report = HandleReport(f) { handle(report) }
+            }
+        }
+        if Date().timeIntervalSince(lastPublish) > 0.5 {
+            lastPublish = Date()
+            byteCount = totals.bytes
+            frameCount = totals.frames
+        }
+    }
+
+    /// 押し始めの1回だけ反応する。
+    private func handle(_ r: HandleReport) {
+        let last = lastHandle
+        lastHandle = r
+        if r.record, last?.record != true { onRecordButton?() }
+        if r.triggerGesture { triggerBlockedUntil = Date().addingTimeInterval(1) }
+        if r.trigger, last?.trigger != true, Date() > triggerBlockedUntil { onTrigger?() }
+        guard mapping == nil, r.zoom != last?.zoom, let zoom = r.zoom else { return }
+        switch zoom {
+        case .teleHold: onZoomDrive?(1)
+        case .wideHold: onZoomDrive?(-1)
+        case .teleRelease, .wideRelease: onZoomDrive?(0)
+        case .teleClick: for _ in 0..<5 { onWheel?(1) }
+        case .wideClick: for _ in 0..<5 { onWheel?(-1) }
+        }
+    }
+
+    // MARK: 首振り
+
+    /// 追尾のずれを受け取る。nilなら止める。
+    func aim(_ offset: CGPoint?, zoom: Double) {
+        guard trackingEnabled, let offset else { target = (0, 0); runaway.reset(); return }
+        let yaw = TrackingControl.speed(offset: offset.x, zoom: zoom)
+        let pitch = TrackingControl.speed(offset: offset.y, zoom: zoom, maxSpeed: 25)
+        if runaway.isRunningAway(error: hypot(offset.x, offset.y), moving: yaw != 0 || pitch != 0,
+                                 time: Date().timeIntervalSinceReferenceDate) {
+            runaway.reset()
+            trackingEnabled = false
+            notice = "被写体から離れたため追尾を止めました。設定の「首振りテスト」で向きを確かめてください"
+            return
+        }
+        drive(yaw: yaw, pitch: pitch)
+    }
+
+    /// 動作確認用に1秒だけ右へゆっくり動かす
+    func nudge() {
+        for i in 0..<10 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.1) { [weak self] in self?.drive(yaw: 8, pitch: 0) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.halt() }
+    }
+
+    private func drive(yaw: Double, pitch: Double) {
+        guard canSend else { return }
+        target = (invertYaw ? -yaw : yaw, invertPitch ? -pitch : pitch)
+        lastTarget = Date()
+        guard sendTimer == nil else { return }
+        sendTimer = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] _ in self?.tick() }
+    }
+
+    private func tick() {
+        // 映像からの更新が途切れたら必ず止める
+        let stale = Date().timeIntervalSince(lastTarget) > 0.3
+        if stale { target = (0, 0) }
+        send(yaw: target.yaw, pitch: target.pitch)
+        if stale { sendTimer?.invalidate(); sendTimer = nil }
+    }
+
+    func halt() {
+        target = (0, 0)
+        guard sendTimer != nil else { return }
+        sendTimer?.invalidate()
+        sendTimer = nil
+        for _ in 0..<3 { send(yaw: 0, pitch: 0) }
+    }
+
+    private func send(yaw: Double, pitch: Double) {
+        guard canSend, let peripheral, let writer else { return }
+        sequence &+= 1
+        let bytes = DUML.speed(yaw: yaw, pitch: pitch, sequence: sequence)
+        let type: CBCharacteristicWriteType = writer.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
+        let limit = max(20, peripheral.maximumWriteValueLength(for: type))
+        for start in stride(from: 0, to: bytes.count, by: limit) {
+            peripheral.writeValue(Data(bytes[start..<min(start + limit, bytes.count)]), for: writer, type: type)
+        }
+    }
+}
+
+extension Gimbal: CBCentralManagerDelegate {
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        switch central.state {
+        case .poweredOn: if status == .searching { search() }
+        case .unauthorized: status = .failed("Bluetoothが許可されていません。設定アプリの「Shibori」で許可してください")
+        case .poweredOff: reset(); status = .failed("Bluetoothがオフです")
+        default: break
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String: Any], rssi: NSNumber) {
+        let label = (advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? p.name ?? "").lowercased()
+        let services = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
+        let looksRight = label.contains("osmo") || label.contains("dji") || label.hasPrefix("om")
+        guard status == .searching, looksRight || (services.contains(Self.service) && label.isEmpty) else { return }
+        open(p)
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) { p.discoverServices([Self.service]) }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        reset()
+        status = .failed("接続できませんでした: \(error?.localizedDescription ?? "")")
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        guard status != .off else { return }
+        reset()
+        status = .failed("接続が切れました")
+    }
+}
+
+extension Gimbal: CBPeripheralDelegate {
+    func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
+        guard let s = p.services?.first(where: { $0.uuid == Self.service }) else {
+            central?.cancelPeripheralConnection(p)
+            reset()
+            status = .failed("ジンバルの通信機能が見つかりません。DJI Mimoを終了してからやり直してください")
+            return
+        }
+        p.discoverCharacteristics(nil, for: s)
+    }
+
+    func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        for c in service.characteristics ?? [] {
+            let isWriter = c.uuid == CBUUID(string: "FFF5")
+            if isWriter { writer = c }
+            if isWriter || c.uuid == CBUUID(string: "FFF4"), c.properties.contains(.notify) { p.setNotifyValue(true, for: c) }
+        }
+        status = .connected
+    }
+
+    func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
+        if let data = c.value { received(data) }
+    }
+}
