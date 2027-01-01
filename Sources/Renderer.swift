@@ -22,6 +22,7 @@ final class PreviewRenderer: NSObject, MTKViewDelegate {
     private var lutTexture: MTLTexture?
     nonisolated(unsafe) private var pixels: CVPixelBuffer?   // lock で保護
     private var color = ColorMode.rec709
+    private var mirrored = false
     nonisolated(unsafe) private var drawPending = false       // lock で保護
     nonisolated private let lock = NSLock()
 
@@ -50,6 +51,9 @@ final class PreviewRenderer: NSObject, MTKViewDelegate {
     }
 
     nonisolated func setColor(_ c: ColorMode) { DispatchQueue.main.async { self.color = c } }
+
+    /// フロントカメラは画面だけ鏡写しにする
+    nonisolated func setMirrored(_ on: Bool) { DispatchQueue.main.async { self.mirrored = on } }
 
     func setLUT(_ cube: CubeLUT?) {
         guard let cube, let device = view.device else { lutTexture = nil; return }
@@ -124,7 +128,7 @@ final class PreviewRenderer: NSObject, MTKViewDelegate {
             flag(eight), flag(full), flag(color.needs10bit),
             flag(color.isLog && assist.logAssist && !(assist.lut && lutTexture != nil)),
             flag(assist.lut && lutTexture != nil), flag(assist.zebra), Float(assist.zebraLevel),
-            flag(assist.peaking), flag(assist.falseColor), 0
+            flag(assist.peaking), flag(assist.falseColor), flag(mirrored)
         ]
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentTexture(y, index: 0)
@@ -158,13 +162,15 @@ final class PreviewRenderer: NSObject, MTKViewDelegate {
                          texture2d<float> yT [[texture(0)]], texture2d<float> cT [[texture(1)]],
                          texture3d<float> lut [[texture(2)]]) {
         constexpr sampler s(filter::linear, address::clamp_to_edge);
+        float2 uv = in.uv;
+        if (p[9] > 0.5) uv.x = 1.0 - uv.x;
         bool eight = p[0] > 0.5, full = p[1] > 0.5, wide = p[2] > 0.5;
         float k = eight ? 1.0 : 65535.0 / 65472.0;
         float top = eight ? 255.0 : 1023.0, u = eight ? 1.0 : 4.0;
         float yo = full ? 0.0 : 16.0 * u / top, ys = full ? 1.0 : top / (219.0 * u);
         float cs = full ? 1.0 : top / (224.0 * u);
-        float Y = (yT.sample(s, in.uv).r * k - yo) * ys;
-        float2 C = (cT.sample(s, in.uv).rg * k - 128.0 * u / top) * cs;
+        float Y = (yT.sample(s, uv).r * k - yo) * ys;
+        float2 C = (cT.sample(s, uv).rg * k - 128.0 * u / top) * cs;
         float3 rgb = wide
             ? float3(Y + 1.4746 * C.y, Y - 0.16455 * C.x - 0.57135 * C.y, Y + 1.8814 * C.x)
             : float3(Y + 1.5748 * C.y, Y - 0.18732 * C.x - 0.46812 * C.y, Y + 1.8556 * C.x);
@@ -194,8 +200,8 @@ final class PreviewRenderer: NSObject, MTKViewDelegate {
         }
         if (p[7] > 0.5) {
             float2 t = 1.0 / float2(yT.get_width(), yT.get_height());
-            float gx = yT.sample(s, in.uv + float2(t.x, 0)).r - yT.sample(s, in.uv - float2(t.x, 0)).r;
-            float gy = yT.sample(s, in.uv + float2(0, t.y)).r - yT.sample(s, in.uv - float2(0, t.y)).r;
+            float gx = yT.sample(s, uv + float2(t.x, 0)).r - yT.sample(s, uv - float2(t.x, 0)).r;
+            float gy = yT.sample(s, uv + float2(0, t.y)).r - yT.sample(s, uv - float2(0, t.y)).r;
             if (length(float2(gx, gy)) > 0.10) rgb = float3(1.0, 0.15, 0.1);
         }
         if (p[5] > 0.5 && Y >= p[6] && fract((in.pos.x + in.pos.y) / 16.0) < 0.5) rgb = float3(0.05);

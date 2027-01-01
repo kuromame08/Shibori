@@ -12,6 +12,7 @@ final class Gimbal: NSObject, ObservableObject {
     @Published private(set) var byteCount = 0
     @Published private(set) var mapping: WheelMapping?
     @Published private(set) var button: ButtonMapping?
+    @Published private(set) var learnedTrigger: ButtonMapping?
     @Published private(set) var learnStep = LearnStep.none
     @Published private(set) var learnResult: String?
     /// 画面の再描画を増やさないよう、変更は通知しない
@@ -47,6 +48,9 @@ final class Gimbal: NSObject, ObservableObject {
     private var learner = WheelLearner()
     private var buttonLearner = ButtonLearner()
     private var wasPressed = false
+    private var triggerDown = false
+    private var lastTrigger = Date.distantPast
+    private var lastAim = Date.distantPast
     private var lastPress = Date.distantPast
     private var sequence: UInt16 = 0
     private var target: (yaw: Double, pitch: Double) = (0, 0)
@@ -54,13 +58,13 @@ final class Gimbal: NSObject, ObservableObject {
     private var sendTimer: Timer?
     private var searchTimer: Timer?
     private var lastHandle: HandleReport?
-    private var triggerBlockedUntil = Date.distantPast
     private var runaway = RunawayGuard()
     private static let service = CBUUID(string: "FFF0")
 
     override init() {
         super.init()
         if let d = UserDefaults.standard.data(forKey: "button") { button = try? JSONDecoder().decode(ButtonMapping.self, from: d) }
+        if let d = UserDefaults.standard.data(forKey: "trigger") { learnedTrigger = try? JSONDecoder().decode(ButtonMapping.self, from: d) }
         if let d = UserDefaults.standard.data(forKey: "wheel") { mapping = try? JSONDecoder().decode(WheelMapping.self, from: d) }
     }
 
@@ -149,24 +153,30 @@ final class Gimbal: NSObject, ObservableObject {
         }
     }
 
-    func learnButton() {
+    /// 覚えた引き金。まだなら、形式が分かっている機種では既定の位置を使う。
+    private var trigger: ButtonMapping? {
+        learnedTrigger ?? (gimbalType == HandleReport.om7Type || gimbalType == HandleReport.om7pType ? .trigger : nil)
+    }
+
+    func learnButton(trigger forTrigger: Bool = false) {
         buttonLearner = ButtonLearner()
         learner = WheelLearner()
         learnResult = nil
         learnStep = .idle
-        note("押し込みの学習開始")
+        note(forTrigger ? "引き金の学習開始" : "押し込みの学習開始")
         advance(after: 3, to: .press)
         DispatchQueue.main.asyncAfter(deadline: .now() + 11) { [weak self] in
             guard let self, self.learnStep == .press else { return }
             self.learnStep = .none
             if let found = self.buttonLearner.result() {
-                self.button = found
-                if let d = try? JSONEncoder().encode(found) { UserDefaults.standard.set(d, forKey: "button") }
-                self.note("押し込みの学習成功 \(found)")
-                self.learnResult = "押し込みを覚えました。押すとレンズが切り替わります"
+                if forTrigger { self.learnedTrigger = found } else { self.button = found }
+                if let d = try? JSONEncoder().encode(found) { UserDefaults.standard.set(d, forKey: forTrigger ? "trigger" : "button") }
+                self.note("学習成功 \(found)")
+                self.learnResult = forTrigger ? "引き金を覚えました。引くと追尾が始まり、もう一度引くと止まります"
+                    : "押し込みを覚えました。押すとレンズが切り替わります"
             } else {
-                self.note("押し込みの学習失敗")
-                self.learnResult = "押し込みの信号を見つけられませんでした。受信ログを送ってください"
+                self.note("学習失敗")
+                self.learnResult = "信号を見つけられませんでした。受信ログを送ってください"
             }
         }
     }
@@ -176,7 +186,7 @@ final class Gimbal: NSObject, ObservableObject {
 
     var logText: String {
         let type = gimbalType.map { String(format: "0x%02X", $0) } ?? "不明"
-        return "Shibori 0.1.3 / 機種 \(type) / 受信 \(totals.bytes)バイト \(totals.frames)件 / 破損 \(parser.badFrames)件\n"
+        return "Shibori 0.2.0 / 機種 \(type) / 受信 \(totals.bytes)バイト \(totals.frames)件 / 破損 \(parser.badFrames)件\n"
             + "左右反転 \(invertYaw) 上下反転 \(invertPitch) ボタン \(useButtons)\n"
             + changes.lines.joined(separator: "\n")
     }
@@ -213,6 +223,14 @@ final class Gimbal: NSObject, ObservableObject {
                     }
                     wasPressed = now
                 }
+                if let now = trigger?.isPressed(f) {
+                    if now, !triggerDown, Date().timeIntervalSince(lastTrigger) > 0.6 {
+                        lastTrigger = Date()
+                        note("引き金")
+                        onTrigger?()
+                    }
+                    triggerDown = now
+                }
                 if let d = mapping?.direction(of: f) { onWheel?(d) }
                 if useButtons, let report = HandleReport(f) { handle(report) }
             }
@@ -230,8 +248,6 @@ final class Gimbal: NSObject, ObservableObject {
         let last = lastHandle
         lastHandle = r
         if r.record, last?.record != true { onRecordButton?() }
-        if r.triggerGesture { triggerBlockedUntil = Date().addingTimeInterval(1) }
-        if r.trigger, last?.trigger != true, Date() > triggerBlockedUntil { onTrigger?() }
         guard mapping == nil, r.zoom != last?.zoom, let zoom = r.zoom else { return }
         switch zoom {
         case .teleHold: onZoomDrive?(1)
@@ -246,7 +262,17 @@ final class Gimbal: NSObject, ObservableObject {
 
     /// 追尾のずれを受け取る。nilなら止める。
     func aim(_ offset: CGPoint?, zoom: Double) {
-        guard trackingEnabled, let offset else { target = (0, 0); runaway.reset(); return }
+        guard trackingEnabled else { target = (0, 0); runaway.reset(); return }
+        guard let offset else {
+            runaway.reset()
+            // 一瞬の見失いでは急に止めず、減速しながら同じ向きに動かす
+            if Date().timeIntervalSince(lastAim) < 0.5 {
+                target = (target.yaw * 0.9, target.pitch * 0.9)
+                lastTarget = Date()
+            } else { target = (0, 0) }
+            return
+        }
+        lastAim = Date()
         let yaw = TrackingControl.speed(offset: offset.x, zoom: zoom)
         let pitch = TrackingControl.speed(offset: offset.y, zoom: zoom, maxSpeed: 25)
         if runaway.isRunningAway(error: hypot(offset.x, offset.y), moving: yaw != 0 || pitch != 0,
@@ -273,7 +299,9 @@ final class Gimbal: NSObject, ObservableObject {
 
     private func drive(yaw: Double, pitch: Double) {
         guard canSend else { return }
-        target = (invertYaw ? -yaw : yaw, invertPitch ? -pitch : pitch)
+        // 急に速くすると映像がぶれて見失うので、速度の上げ方を抑える
+        func ease(_ now: Double, _ goal: Double) -> Double { abs(goal) < abs(now) ? goal : now + min(max(goal - now, -5), 5) }
+        target = (ease(target.yaw, invertYaw ? -yaw : yaw), ease(target.pitch, invertPitch ? -pitch : pitch))
         lastTarget = Date()
         guard sendTimer == nil else { return }
         sendTimer = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] _ in self?.tick() }

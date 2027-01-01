@@ -217,9 +217,16 @@ struct WheelMapping: Codable, Equatable {
     /// 向きごとに決まった値が来る場合に使う
     var teleValues: [UInt8] = []
     var wideValues: [UInt8] = []
+    /// 向きごとに別のビットが立つ場合に使う
+    var teleButton: ButtonMapping?
+    var wideButton: ButtonMapping?
 
     /// +1=望遠側、-1=広角側、nil=ホイール以外
     func direction(of f: DUMLFrame) -> Int? {
+        if let teleButton, let wideButton {
+            if teleButton.isPressed(f) == true { return 1 }
+            return wideButton.isPressed(f) == true ? -1 : nil
+        }
         guard f.commandSet == commandSet, f.command == command, f.payload.count == length else { return nil }
         let value = f.payload[offset]
         if value == rest { return nil }
@@ -281,6 +288,36 @@ struct WheelLearner {
                 if score > (best?.score ?? 0) { best = (m, score) }
             }
         }
+        if let best { return best.mapping }
+        // 望遠と広角が別々のビットで届く場合
+        guard let t = exclusiveBit(.tele, not: .wide), let w = exclusiveBit(.wide, not: .tele) else { return nil }
+        return WheelMapping(commandSet: t.commandSet, command: t.command, length: t.length, offset: t.offset, rest: t.rest,
+                            teleButton: t, wideButton: w)
+    }
+
+    /// 片方に回したときだけ立つビットを探す。
+    private func exclusiveBit(_ phase: Phase, not other: Phase) -> ButtonMapping? {
+        var best: (mapping: ButtonMapping, count: Int)?
+        for (key, list) in samples[phase] ?? [:] {
+            if (key.set == 0x04 && key.command == 0x05) || (key.set == 0x05 && key.command == 0x06) { continue }
+            let idle = samples[.idle]?[key] ?? []
+            if !idle.isEmpty && idle.count < 10 { continue }
+            let opposite = samples[other]?[key] ?? []
+            let first = key.set == 0x04 && key.command == 0x57 && key.length >= 7 ? 4 : 0
+            for i in stride(from: first, to: key.length, by: 1) {
+                let restValues = Set(idle.map { $0[i] })
+                guard restValues.count <= 1 else { continue }
+                let rest = restValues.first ?? 0
+                for bit in 0..<8 {
+                    let mask = UInt8(1) << UInt8(bit)
+                    let on = list.filter { ($0[i] ^ rest) & mask != 0 }.count
+                    let off = opposite.filter { ($0[i] ^ rest) & mask != 0 }.count
+                    guard on >= 2, Double(off) <= Double(on) * 0.25, on > (best?.count ?? 0) else { continue }
+                    best = (ButtonMapping(commandSet: key.set, command: key.command, length: key.length,
+                                          offset: i, rest: rest, mask: mask), on)
+                }
+            }
+        }
         return best?.mapping
     }
 }
@@ -288,6 +325,9 @@ struct WheelLearner {
 // MARK: - ボタンの学習
 
 struct ButtonMapping: Codable, Equatable {
+    /// Osmo Mobile 7の引き金。7Pも同じ形式で届く。
+    static let trigger = ButtonMapping(commandSet: 0x04, command: 0x57, length: 8, offset: 4, rest: 0x01, mask: 0x10)
+
     var commandSet: UInt8
     var command: UInt8
     var length: Int
@@ -409,89 +449,143 @@ struct RunawayGuard {
     }
 }
 
-// MARK: - 見た目の模様による追尾
+// MARK: - 見た目による追尾
 
-struct GrayImage {
+/// 追尾用に縮めた映像。明るさと色を同じ大きさで持つ。
+struct TrackImage {
     var width: Int
     var height: Int
-    var pixels: [UInt8]
+    var luma: [UInt8] = []
+    var cb: [UInt8] = []
+    var cr: [UInt8] = []
 }
 
-/// タップした周辺の模様を覚え、次のコマで一番似ている場所を探す。人以外の物も追える。
+/// 覚えた模様と色に一番近い場所と大きさを、次のコマで探す。人以外の物も追える。
 struct TemplateTracker {
-    let halfWidth: Int
-    let halfHeight: Int
-    private(set) var x: Int
-    private(set) var y: Int
-    private var template: [Float] = []
-    private var misses = 0
+    private static let grid = 10   // 中心から片側の標本数
+    private struct Look { var luma: [Float] = []; var cb: [Float] = []; var cr: [Float] = [] }
 
-    /// 座標は左上原点の 0...1
-    init?(image: GrayImage, centerX: Double, centerY: Double) {
-        let side = max(image.width, image.height) / 16
-        halfWidth = side
-        halfHeight = side
-        guard side >= 4, image.width > side * 4, image.height > side * 4 else { return nil }
-        x = min(max(Int(centerX * Double(image.width)), side), image.width - side - 1)
-        y = min(max(Int(centerY * Double(image.height)), side), image.height - side - 1)
-        template = patch(image, x, y)
+    private(set) var x: Double
+    private(set) var y: Double
+    private(set) var scale = 1.0
+    private let halfWidth: Double
+    private let halfHeight: Double
+    private var vx = 0.0
+    private var vy = 0.0
+    private var original: Look     // 追い始めの見た目
+    private var recent: Look       // 少しずつ更新する見た目
+    private(set) var misses = 0
+
+    /// 座標と大きさは左上原点の 0...1
+    init?(image: TrackImage, centerX: Double, centerY: Double, width: Double, height: Double) {
+        guard image.width > 40, image.height > 40, image.luma.count == image.width * image.height else { return nil }
+        x = centerX * Double(image.width)
+        y = centerY * Double(image.height)
+        halfWidth = max(6, width * Double(image.width) / 2)
+        halfHeight = max(6, height * Double(image.height) / 2)
+        original = Look()
+        recent = Look()
+        original = look(image, x, y, 1)
+        recent = original
     }
 
-    private func patch(_ image: GrayImage, _ cx: Int, _ cy: Int) -> [Float] {
-        var out: [Float] = []
-        out.reserveCapacity((halfWidth + 1) * (halfHeight + 1))
-        for dy in stride(from: -halfHeight, through: halfHeight, by: 2) {
-            let row = (cy + dy) * image.width + cx
-            for dx in stride(from: -halfWidth, through: halfWidth, by: 2) { out.append(Float(image.pixels[row + dx])) }
+    /// 今の範囲（0...1、左上原点）
+    func box(in image: TrackImage) -> (x: Double, y: Double, width: Double, height: Double) {
+        let w = Double(image.width), h = Double(image.height)
+        return ((x - halfWidth * scale) / w, (y - halfHeight * scale) / h, halfWidth * scale * 2 / w, halfHeight * scale * 2 / h)
+    }
+
+    private func look(_ image: TrackImage, _ cx: Double, _ cy: Double, _ s: Double) -> Look {
+        var out = Look()
+        let g = Self.grid
+        for j in -g...g {
+            let py = min(max(Int(cy + Double(j) * halfHeight * s / Double(g)), 0), image.height - 1)
+            for i in -g...g {
+                let px = min(max(Int(cx + Double(i) * halfWidth * s / Double(g)), 0), image.width - 1)
+                let k = py * image.width + px
+                out.luma.append(Float(image.luma[k]))
+                out.cb.append(Float(image.cb[k]))
+                out.cr.append(Float(image.cr[k]))
+            }
         }
         return out
     }
 
-    /// 明るさの違いに影響されない似具合（-1...1）
-    private func similarity(_ a: [Float], _ b: [Float]) -> Float {
-        let n = Float(a.count)
-        var sa: Float = 0, sb: Float = 0
-        for i in a.indices { sa += a[i]; sb += b[i] }
-        let ma = sa / n, mb = sb / n
-        var ab: Float = 0, aa: Float = 0, bb: Float = 0
-        for i in a.indices {
-            let p = a[i] - ma, q = b[i] - mb
-            ab += p * q; aa += p * p; bb += q * q
+    /// 模様の一致（明るさの違いは無視）と色の近さを合わせた点数。1に近いほど似ている。
+    private func score(_ ref: Look, _ image: TrackImage, _ cx: Double, _ cy: Double, _ s: Double) -> Float {
+        let g = Self.grid
+        let n = Float(ref.luma.count)
+        var sa: Float = 0, sb: Float = 0, saa: Float = 0, sbb: Float = 0, sab: Float = 0, diff: Float = 0
+        var k = 0
+        for j in -g...g {
+            let py = min(max(Int(cy + Double(j) * halfHeight * s / Double(g)), 0), image.height - 1)
+            let row = py * image.width
+            for i in -g...g {
+                let p = row + min(max(Int(cx + Double(i) * halfWidth * s / Double(g)), 0), image.width - 1)
+                let a = ref.luma[k], b = Float(image.luma[p])
+                sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b
+                diff += abs(ref.cb[k] - Float(image.cb[p])) + abs(ref.cr[k] - Float(image.cr[p]))
+                k += 1
+            }
         }
-        let d = (aa * bb).squareRoot()
-        return d > n ? ab / d : 0   // 模様のない平らな場所は判定しない
+        let va = saa - sa * sa / n, vb = sbb - sb * sb / n
+        let pattern = va > n && vb > n ? (sab - sa * sb / n) / (va * vb).squareRoot() : 0
+        let color = max(0, 1 - diff / n / 2 / 20)
+        return 0.6 * pattern + 0.4 * color
     }
 
-    /// 見つかれば似具合を返し、x と y を更新する。
-    mutating func update(_ image: GrayImage) -> Float? {
-        // 見失っている間は探す範囲を広げる
-        let radius = halfWidth * (misses > 3 ? 3 : 1)
-        var best: (score: Float, x: Int, y: Int) = (-1, x, y)
-        func search(_ cx: Int, _ cy: Int, _ r: Int, _ step: Int) {
-            for ny in stride(from: cy - r, through: cy + r, by: step) {
-                for nx in stride(from: cx - r, through: cx + r, by: step) {
-                    guard nx >= halfWidth, ny >= halfHeight, nx < image.width - halfWidth, ny < image.height - halfHeight else { continue }
-                    let s = similarity(template, patch(image, nx, ny))
-                    if s > best.score { best = (s, nx, ny) }
+    /// 見つかれば点数を返し、位置と大きさを更新する。
+    mutating func update(_ image: TrackImage) -> Float? {
+        let small = min(halfWidth, halfHeight) * scale
+        let reach = max(12, max(halfWidth, halfHeight) * scale) * min(1 + Double(misses) * 0.4, 5)
+        let step = max(2, small / 5)
+        let usesOriginal = misses > 0
+        func rate(_ cx: Double, _ cy: Double, _ s: Double) -> Float {
+            let now = score(recent, image, cx, cy, s)
+            return usesOriginal ? max(now, score(original, image, cx, cy, s)) : now
+        }
+        var best: (score: Float, x: Double, y: Double, scale: Double) = (-1, x, y, scale)
+        func search(_ cx: Double, _ cy: Double, _ r: Double, _ step: Double, _ s: Double) {
+            for ny in stride(from: cy - r, through: cy + r, by: step) where ny >= 0 && ny < Double(image.height) {
+                for nx in stride(from: cx - r, through: cx + r, by: step) where nx >= 0 && nx < Double(image.width) {
+                    let v = rate(nx, ny, s)
+                    if v > best.score { best = (v, nx, ny, s) }
                 }
             }
         }
-        search(x, y, radius, 3)
-        search(best.x, best.y, 2, 1)
-        guard best.score > 0.5 else { misses += 1; return nil }
+        search(x + vx, y + vy, reach, step, scale)
+        search(best.x, best.y, step, 1, scale)
+        for s in [scale * 0.94, scale * 1.06] where s > 0.3 && s < 3.5 { search(best.x, best.y, 1, 1, s) }
+
+        guard best.score > 0.62 else {
+            misses += 1
+            vx *= 0.8
+            vy *= 0.8
+            return nil
+        }
+        vx = misses == 0 ? vx * 0.4 + (best.x - x) * 0.6 : 0
+        vy = misses == 0 ? vy * 0.4 + (best.y - y) * 0.6 : 0
         misses = 0
         x = best.x
         y = best.y
-        if best.score > 0.8 {
-            // 見た目の変化に少しずつ合わせる
-            let now = patch(image, x, y)
-            for i in template.indices { template[i] += (now[i] - template[i]) * 0.05 }
+        scale = best.scale
+        // 最初の見た目から離れすぎない範囲で、今の見た目に合わせる
+        if best.score > 0.75, score(original, image, x, y, scale) > 0.45 {
+            let now = look(image, x, y, scale)
+            for i in recent.luma.indices {
+                recent.luma[i] += (now.luma[i] - recent.luma[i]) * 0.08
+                recent.cb[i] += (now.cb[i] - recent.cb[i]) * 0.08
+                recent.cr[i] += (now.cr[i] - recent.cr[i]) * 0.08
+            }
         }
         return best.score
     }
 
-    mutating func move(toX nx: Double, y ny: Double, in image: GrayImage) {
-        x = min(max(Int(nx * Double(image.width)), halfWidth), image.width - halfWidth - 1)
-        y = min(max(Int(ny * Double(image.height)), halfHeight), image.height - halfHeight - 1)
+    /// 別の方法で見つかった位置に合わせ直す（0...1）
+    mutating func move(toX nx: Double, y ny: Double, in image: TrackImage) {
+        x = nx * Double(image.width)
+        y = ny * Double(image.height)
+        vx = 0
+        vy = 0
     }
 }

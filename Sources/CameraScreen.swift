@@ -25,7 +25,10 @@ struct CameraScreen: View {
     @State private var pinchStart: Double?
     @State private var focusMark: CGPoint?
     @State private var speedInAngle = true
-    @AppStorage("lensCycle") private var lensCycle = "13mm,24mm,100mm"
+    @AppStorage("lensCycle") private var lensCycle = CameraScreen.defaultCycle
+    @State private var cycleTarget: String?
+    @State private var flash = false
+    @State private var cycleShown: Date?
 
     var body: some View {
         GeometryReader { geo in
@@ -47,6 +50,8 @@ struct CameraScreen: View {
                         .frame(maxHeight: .infinity, alignment: .top).padding(.top, 64)
                         .allowsHitTesting(false)
                 }
+                if flash { Color.white.opacity(0.6).allowsHitTesting(false) }
+                if let cycleTarget { cycleBar(cycleTarget).frame(maxHeight: .infinity, alignment: .top).padding(.top, 100) }
                 if let text = camera.message { toast(text) }
             }
         }
@@ -66,8 +71,8 @@ struct CameraScreen: View {
             gimbal.onTrigger = {
                 guard gimbal.canSend else { return }
                 gimbal.trackingEnabled.toggle()
-                // 引き金で始めたときは画面中央の被写体を追う
-                if gimbal.trackingEnabled { camera.track(at: CGPoint(x: 0.5, y: 0.5)) }
+                // 引き金で始めたときは、追う相手を自動で選ぶ
+                if gimbal.trackingEnabled { camera.trackAutomatically() }
             }
         }
         .onChange(of: assist) { _, v in camera.renderer.assist = v }
@@ -85,7 +90,10 @@ struct CameraScreen: View {
                 UIApplication.shared.isIdleTimerDisabled = true
             } else if now == .background {
                 gimbal.halt()
+                // 録画中にアプリを離れても、ファイルを閉じ終えるまで動かす
+                let task = UIApplication.shared.beginBackgroundTask()
                 camera.stop()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 8) { UIApplication.shared.endBackgroundTask(task) }
             }
         }
         .sensoryFeedback(.impact, trigger: camera.isRecording)
@@ -261,21 +269,46 @@ struct CameraScreen: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// 設定で選んだレンズを順番に切り替える。録画中は同じカメラのレンズだけを回る。
+    /// 設定で選んだレンズを順番に切り替える。
     private func cycleLens() {
-        let chosen = lensCycle.split(separator: ",").map(String.init)
-        let list = Lens.all.filter { chosen.contains($0.name) && (!camera.isRecording || $0.sharesCamera(with: camera.lens)) }
-        guard let name = Rotation.next(after: camera.lens.name, in: list.map(\.name)),
-              let next = list.first(where: { $0.name == name }), next != camera.lens else {
-            camera.message = camera.isRecording ? "録画中に切り替えられるレンズがありません" : "設定で、切り替えるレンズを2つ以上選んでください"
+        // ジンバルからの呼び出しでは @AppStorage が古い値のことがあるので、保存先を直接読む
+        let list = Self.rotation(UserDefaults.standard.string(forKey: "lensCycle") ?? Self.defaultCycle)
+        guard let name = Rotation.next(after: camera.lens.name, in: list), let next = Lens.all.first(where: { $0.name == name }) else {
+            camera.message = "設定で、切り替えるレンズを2つ以上選んでください"
             return
         }
         camera.select(next)
+        withAnimation { cycleTarget = name }
+        let stamp = Date()
+        cycleShown = stamp
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { if cycleShown == stamp { withAnimation { cycleTarget = nil } } }
+    }
+
+    static let defaultCycle = "13mm,24mm,100mm"
+    private static func rotation(_ text: String) -> [String] {
+        let chosen = text.split(separator: ",").map(String.init)
+        return Lens.all.map(\.name).filter { chosen.contains($0) }
+    }
+
+    /// 押し込みで切り替えたとき、どのレンズを回っているかを少しの間だけ見せる。
+    private func cycleBar(_ target: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 13))
+            ForEach(Self.rotation(lensCycle), id: \.self) { name in
+                Text(name).font(.system(size: 15, weight: .bold))
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(name == target ? Color.blue : Color.clear, in: Capsule())
+            }
+        }
+        .foregroundStyle(Color.white)
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .background(.black.opacity(0.7), in: Capsule())
+        .allowsHitTesting(false)
     }
 
     private func lensChoice(_ l: Lens) -> some View {
         let on = l == camera.lens
-        let blocked = camera.isRecording && !l.sharesCamera(with: camera.lens)
+        let order = Self.rotation(lensCycle).firstIndex(of: l.name)
         return Button { camera.select(l) } label: {
             VStack(spacing: 3) {
                 HStack(alignment: .bottom, spacing: 1) {
@@ -286,11 +319,17 @@ struct CameraScreen: View {
             }
             .frame(width: 60, height: 52)
             .background(on ? Color.blue : Color.clear, in: RoundedRectangle(cornerRadius: 10))
-            .foregroundStyle(Color.white.opacity(blocked ? 0.3 : 1))
+            .foregroundStyle(Color.white)
+            .overlay(alignment: .topTrailing) {
+                // ホイール押し込みで回る順番
+                if let order {
+                    Text("\(order + 1)").font(.system(size: 10, weight: .bold)).foregroundStyle(Color.black)
+                        .frame(width: 16, height: 16).background(Color.amber, in: Circle())
+                }
+            }
         }
         .buttonStyle(.plain)
-        .disabled(blocked)
-        .accessibilityLabel("レンズ \(l.name)")
+        .accessibilityLabel("レンズ \(l.name)" + (order.map { "、切り替え順 \($0 + 1)番目" } ?? ""))
     }
 
     private func zoomButton(_ direction: Int) -> some View {
@@ -318,6 +357,21 @@ struct CameraScreen: View {
             HStack(spacing: 6) {
                 lockButton("露出", locked: camera.exposureHeld) { camera.holdExposure(!camera.exposureHeld) }
                 lockButton("ピント", locked: camera.focusLocked) { camera.setFocus(camera.focusLocked ? nil : camera.readout.focus) }
+                Button {
+                    camera.takePhoto()
+                    flash = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { withAnimation(.easeOut(duration: 0.25)) { flash = false } }
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: "camera.fill").font(.system(size: 16))
+                        Text("写真").font(.system(size: 9, weight: .semibold))
+                    }
+                    .frame(width: 42, height: 42)
+                    .background(Color.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+                    .foregroundStyle(Color.white)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("写真を撮る")
             }
             menuButtons
         }
