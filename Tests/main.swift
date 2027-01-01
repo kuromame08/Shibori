@@ -67,6 +67,40 @@ let bm = bits.result()
 check(bm?.direction(of: handle(0x01, 0x03)) == 1 && bm?.direction(of: handle(0x01, 0x18)) == -1
       && bm?.direction(of: handle(0x01)) == nil, "決まった値で来るホイールの学習")
 
+var mixed = WheelLearner()
+for _ in 0..<12 { mixed.add(handle(0x01), phase: .idle) }
+for n in 0..<20 {
+    mixed.add(handle(0x01, n < 18 ? 0x03 : 0x04), phase: .tele)
+    mixed.add(handle(0x01, n < 2 ? 0x03 : 0x18), phase: .wide)
+}
+let mm = mixed.result()
+check(mm?.direction(of: handle(0x01, 0x03)) == 1 && mm?.direction(of: handle(0x01, 0x18)) == -1, "回しすぎが混ざったホイールの学習")
+
+var changes = ChangeLog()
+for _ in 0..<5 { changes.add(handle(0x01), phase: "none", time: 0) }
+changes.add(handle(0x01, 0, 0x08), phase: "none", time: 1)
+changes.add(handle(0x01), phase: "none", time: 2)
+check(changes.lines.count == 3, "ログは変化だけを残す")
+
+func scene(_ cx: Int, _ cy: Int, light: Int = 0) -> GrayImage {
+    var g = GrayImage(width: 320, height: 180, pixels: [])
+    for y in 0..<180 {
+        for x in 0..<320 {
+            let inside = abs(x - cx) < 10 && abs(y - cy) < 16
+            let v = inside ? (((x - cx + 40) / 5) * 37 + ((y - cy + 40) / 5) * 91) % 160 + 50 : 90 + (x * 7 + y * 13) % 11
+            g.pixels.append(UInt8(min(255, v + light)))
+        }
+    }
+    return g
+}
+var can = TemplateTracker(image: scene(100, 90), centerX: 100.0 / 320, centerY: 0.5)
+var followed = can != nil
+for i in 1...20 {
+    if can?.update(scene(100 + i * 6, 90 - i, light: i)) == nil { followed = false }
+}
+check(followed && abs((can?.x ?? 0) - 220) <= 2 && abs((can?.y ?? 0) - 70) <= 2, "動く物を模様で追える")
+check(can?.update(GrayImage(width: 320, height: 180, pixels: [UInt8](repeating: 90, count: 320 * 180))) == nil, "消えたら見失いと判定")
+
 var away = RunawayGuard()
 var ran = false
 for i in 0..<20 { ran = away.isRunningAway(error: 0.1 + Double(i) * 0.02, moving: true, time: Double(i) * 0.1) || ran }
