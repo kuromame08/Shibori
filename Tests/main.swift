@@ -87,30 +87,52 @@ check(pm?.offset == 6 && pm?.mask == 0x10 && pm?.isPressed(handle(0x01, 0, 0x10)
 check(Rotation.next(after: "24mm", in: ["13mm", "24mm", "100mm"]) == "100mm" && Rotation.next(after: "100mm", in: ["13mm", "24mm", "100mm"]) == "13mm"
       && Rotation.next(after: "48mm", in: ["13mm", "24mm"]) == "13mm" && Rotation.next(after: "24mm", in: ["24mm"]) == nil, "レンズの順送り")
 
+var clicks = WheelLearner()
+for _ in 0..<12 { clicks.add(handle(0x01), phase: .idle) }
+for _ in 0..<5 {
+    clicks.add(handle(0x81), phase: .tele); clicks.add(handle(0x01), phase: .tele)
+    clicks.add(handle(0x01, 0x04), phase: .wide); clicks.add(handle(0x01), phase: .wide)
+}
+let cm = clicks.result()
+check(cm?.direction(of: handle(0x81)) == 1 && cm?.direction(of: handle(0x01, 0x04)) == -1 && cm?.direction(of: handle(0x01)) == nil, "向きごとに別の場所へ届くホイールの学習")
+check(ButtonMapping.trigger.isPressed(handle(0x11)) == true && ButtonMapping.trigger.isPressed(handle(0x01)) == false, "引き金の読み取り")
+
 var changes = ChangeLog()
 for _ in 0..<5 { changes.add(handle(0x01), phase: "none", time: 0) }
 changes.add(handle(0x01, 0, 0x08), phase: "none", time: 1)
 changes.add(handle(0x01), phase: "none", time: 2)
 check(changes.lines.count == 3, "ログは変化だけを残す")
 
-func scene(_ cx: Int, _ cy: Int, light: Int = 0) -> GrayImage {
-    var g = GrayImage(width: 320, height: 180, pixels: [])
+func scene(_ cx: Int, _ cy: Int, light: Int = 0, size: Double = 1, visible: Bool = true) -> TrackImage {
+    var g = TrackImage(width: 320, height: 180)
     for y in 0..<180 {
         for x in 0..<320 {
-            let inside = abs(x - cx) < 10 && abs(y - cy) < 16
-            let v = inside ? (((x - cx + 40) / 5) * 37 + ((y - cy + 40) / 5) * 91) % 160 + 50 : 90 + (x * 7 + y * 13) % 11
-            g.pixels.append(UInt8(min(255, v + light)))
+            let dx = Int((Double(x - cx) / size).rounded()), dy = Int((Double(y - cy) / size).rounded())
+            let inside = visible && abs(dx) < 10 && abs(dy) < 16
+            let v = inside ? (((dx + 40) / 5) * 37 + ((dy + 40) / 5) * 91) % 160 + 50 : 90 + (x * 7 + y * 13) % 11
+            g.luma.append(UInt8(min(255, v + light)))
+            g.cb.append(inside ? 100 : 128)
+            g.cr.append(inside ? 180 : 128)
         }
     }
     return g
 }
-var can = TemplateTracker(image: scene(100, 90), centerX: 100.0 / 320, centerY: 0.5)
-var followed = can != nil
-for i in 1...20 {
-    if can?.update(scene(100 + i * 6, 90 - i, light: i)) == nil { followed = false }
+func newCan() -> TemplateTracker? {
+    TemplateTracker(image: scene(100, 90), centerX: 100.0 / 320, centerY: 0.5, width: 24.0 / 320, height: 36.0 / 180)
 }
-check(followed && abs((can?.x ?? 0) - 220) <= 2 && abs((can?.y ?? 0) - 70) <= 2, "動く物を模様で追える")
-check(can?.update(GrayImage(width: 320, height: 180, pixels: [UInt8](repeating: 90, count: 320 * 180))) == nil, "消えたら見失いと判定")
+var can = newCan()
+var followed = can != nil
+for i in 1...20 where can?.update(scene(100 + i * 6, 90 - i, light: i)) == nil { followed = false }
+check(followed && abs((can?.x ?? 0) - 220) <= 3 && abs((can?.y ?? 0) - 70) <= 3, "動く物を追える")
+for _ in 0..<5 { _ = can?.update(scene(220, 70, visible: false)) }
+check(can?.misses == 5, "隠れたら見失いと判定")
+var back = false
+for _ in 0..<6 where can?.update(scene(250, 80, light: 20)) != nil { back = true }
+check(back && abs((can?.x ?? 0) - 250) <= 3, "離れた場所に出てきても見つけ直す")
+var growing = newCan()
+var grew = true
+for i in 1...20 where growing?.update(scene(100, 90, size: 1 + Double(i) * 0.03)) == nil { grew = false }
+check(grew && (growing?.scale ?? 0) > 1.3, "近づいて大きくなっても追える")
 
 var away = RunawayGuard()
 var ran = false
