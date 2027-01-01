@@ -250,7 +250,7 @@ struct WheelLearner {
             // 姿勢や電池など、ゆっくり届く状態通知は安静時の変化を見分けられないので除く
             if !idle.isEmpty && idle.count < 10 { continue }
             // 04/57 の先頭4バイトはジョイスティック
-            let first = key.set == 0x04 && key.command == 0x57 ? 4 : 0
+            let first = key.set == 0x04 && key.command == 0x57 && key.length >= 7 ? 4 : 0
             for i in stride(from: first, to: key.length, by: 1) {
                 let restValues = Set(idle.map { $0[i] })
                 guard restValues.count <= 1 else { continue }
