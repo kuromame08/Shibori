@@ -147,7 +147,7 @@ final class Gimbal: NSObject, ObservableObject {
 
     var logText: String {
         let type = gimbalType.map { String(format: "0x%02X", $0) } ?? "不明"
-        return "Shibori 0.1.1 / 機種 \(type) / 受信 \(totals.bytes)バイト \(totals.frames)件 / 破損 \(parser.badFrames)件\n"
+        return "Shibori 0.1.2 / 機種 \(type) / 受信 \(totals.bytes)バイト \(totals.frames)件 / 破損 \(parser.badFrames)件\n"
             + "左右反転 \(invertYaw) 上下反転 \(invertPitch) ボタン \(useButtons)\n"
             + changes.lines.joined(separator: "\n")
     }

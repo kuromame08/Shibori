@@ -87,15 +87,31 @@ struct RecordSettings: Codable, Equatable {
 struct Lens: Identifiable, Equatable {
     let name: String
     let type: AVCaptureDevice.DeviceType
+    var position: AVCaptureDevice.Position = .back
+    /// 倍率1のときの焦点距離（35mm換算のおよその値）
+    let millimeters: Double
+    /// このレンズを選んだときの倍率。48mmと200mmは中央部分を使う。
+    var zoom = 1.0
+    var hasIris = false
     var id: String { name }
-    static let all = [Lens(name: "0.5×", type: .builtInUltraWideCamera),
-                      Lens(name: "1×", type: .builtInWideAngleCamera),
-                      Lens(name: "4×", type: .builtInTelephotoCamera)]
+    var isFront: Bool { position == .front }
+    func sharesCamera(with other: Lens) -> Bool { type == other.type && position == other.position }
+
+    static let all = [
+        Lens(name: "フロント", type: .builtInWideAngleCamera, position: .front, millimeters: 20),
+        Lens(name: "13mm", type: .builtInUltraWideCamera, millimeters: 13),
+        Lens(name: "24mm", type: .builtInWideAngleCamera, millimeters: 24, hasIris: true),
+        Lens(name: "48mm", type: .builtInWideAngleCamera, millimeters: 24, zoom: 2, hasIris: true),
+        Lens(name: "100mm", type: .builtInTelephotoCamera, millimeters: 100),
+        Lens(name: "200mm", type: .builtInTelephotoCamera, millimeters: 100, zoom: 2)
+    ]
+    static let standard = all[2]
 }
 
 /// 画面に出す現在値。1秒に10回更新する。
 struct Readout: Equatable {
     var aperture = 0.0, seconds = 0.02, iso = 100.0, focus = 0.5, zoom = 1.0
+    var kelvin = 5600.0, tint = 0.0
     var variableAperture = false
     var levels: [Float] = []
 }
@@ -112,7 +128,7 @@ struct Ranges: Equatable {
 
 final class Camera: NSObject, ObservableObject {
     @Published private(set) var settings = RecordSettings()
-    @Published private(set) var lens = Lens.all[1]
+    @Published private(set) var lens = Lens.standard
     @Published private(set) var readout = Readout()
     @Published private(set) var ranges = Ranges()
     @Published private(set) var locks: Set<ExposureParam> = []
@@ -121,6 +137,8 @@ final class Camera: NSObject, ObservableObject {
     @Published private(set) var kelvin: Double?
     @Published private(set) var tint = 0.0
     @Published private(set) var focusLocked = false
+    /// 絞り・シャッター・ISOを今の明るさのまま止めている
+    @Published private(set) var exposureHeld = false
     @Published private(set) var isRecording = false
     @Published private(set) var recordStart: Date?
     @Published private(set) var histogram: [Float] = []
@@ -148,6 +166,7 @@ final class Camera: NSObject, ObservableObject {
     private var angle: Double?
     private var configured = false
     private var previewAngle: CGFloat = 0
+    private var coordinator: AVCaptureDevice.RotationCoordinator?   // フロントカメラだけで使う
 
     // 以下は frameQueue だけで使う
     private var frameCount = 0
@@ -156,6 +175,7 @@ final class Camera: NSObject, ObservableObject {
     private var pendingTap: CGPoint?
     private var lost = 0
     private var visionMisses = 0
+    private var trackSign = 1.0   // フロントは鏡写しで上下の傾きも逆になる
     private var template: TemplateTracker?
 
     private var timer: Timer?
@@ -279,11 +299,13 @@ final class Camera: NSObject, ObservableObject {
         guard let device, let format = self.format(for: s, on: device) else { return false }
         do {
             try device.lockForConfiguration()
+            let zoom = device.videoZoomFactor
             device.activeFormat = format
             device.activeColorSpace = s.color.space
             device.activeVideoMinFrameDuration = s.rate.duration
             device.activeVideoMaxFrameDuration = s.rate.duration
             device.isSubjectAreaChangeMonitoringEnabled = false
+            device.videoZoomFactor = min(max(zoom, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
             device.unlockForConfiguration()
         } catch {
             report("カメラを設定できませんでした: \(error.localizedDescription)")
@@ -317,7 +339,7 @@ final class Camera: NSObject, ObservableObject {
         r.isos = Scale.isos(min: Double(format.minISO), max: Double(format.maxISO))
         r.minSeconds = format.minExposureDuration.seconds
         r.maxSeconds = min(format.maxExposureDuration.seconds, s.rate.duration.seconds)
-        r.maxZoom = Double(min(device.maxAvailableVideoZoomFactor, 10))
+        r.maxZoom = Double(min(device.maxAvailableVideoZoomFactor, 30))
 
         if let angle { wanted[.shutter] = clampSeconds(Scale.seconds(angle: angle, fps: s.rate.fps), r) }
         if lo >= hi { wanted[.aperture] = nil }
@@ -334,22 +356,35 @@ final class Camera: NSObject, ObservableObject {
     private func clampSeconds(_ v: Double, _ r: Ranges) -> Double { min(max(v, r.minSeconds), r.maxSeconds) }
 
     func select(_ next: Lens) {
-        guard !isRecording else { message = "録画中はレンズを切り替えられません。ズームは使えます"; return }
+        if next.sharesCamera(with: lens) {
+            // 同じカメラの中での切り替えはズームだけなので、録画中でもできる
+            lens = next
+            zoom(to: next.zoom)
+            return
+        }
+        guard !isRecording else { message = "録画中は、別のカメラのレンズに切り替えられません"; return }
         stopTracking()
         queue.async {
-            guard self.configured, let old = self.input, old.device.deviceType != next.type else { return }
-            guard let camera = AVCaptureDevice.default(next.type, for: .video, position: .back),
+            guard self.configured, let old = self.input else { return }
+            guard let camera = AVCaptureDevice.default(next.type, for: .video, position: next.position),
                   let added = try? AVCaptureDeviceInput(device: camera) else {
-                self.report("\(next.name)のレンズが見つかりません"); return
+                self.report("\(next.name)のカメラが見つかりません"); return
             }
             self.session.beginConfiguration()
             self.session.removeInput(old)
             let ok = self.session.canAddInput(added)
             self.session.addInput(ok ? added : old)
             self.session.commitConfiguration()
-            guard ok else { self.report("\(next.name)に切り替えられませんでした"); return }
+            guard ok else {
+                _ = self.apply(self.active)
+                self.report("\(next.name)に切り替えられませんでした")
+                return
+            }
             self.input = added
-            // レンズごとに範囲が違うため、手動設定はオートに戻す
+            let front = next.isFront
+            self.coordinator = front ? AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: nil) : nil
+            self.frameQueue.async { self.trackSign = front ? -1 : 1 }
+            // レンズごとに範囲が違うため、手動設定は自動に戻す
             self.wanted = [:]
             self.recency = []
             self.angle = nil
@@ -364,8 +399,13 @@ final class Camera: NSObject, ObservableObject {
             if !self.apply(current) {
                 var fallback = RecordSettings()
                 fallback.resolution = .hd
+                fallback.rate = .f30
                 self.report("\(next.name)では今の収録形式が使えないため、設定を変更しました")
                 if !self.apply(RecordSettings()) { _ = self.apply(fallback) }
+            }
+            if (try? camera.lockForConfiguration()) != nil {
+                camera.videoZoomFactor = min(max(CGFloat(next.zoom), camera.minAvailableVideoZoomFactor), camera.maxAvailableVideoZoomFactor)
+                camera.unlockForConfiguration()
             }
         }
     }
@@ -476,7 +516,23 @@ final class Camera: NSObject, ObservableObject {
                 device.setExposureModeCustom(lensAperture: aperture, duration: duration, iso: iso, completionHandler: nil)
             }
         } catch { report("露出を変更できませんでした") }
-        DispatchQueue.main.async { self.locks = set }
+        DispatchQueue.main.async { self.locks = set; self.exposureHeld = false }
+    }
+
+    /// 露出をまとめて今の状態で止める。解除すると、止める前の設定に戻る。
+    func holdExposure(_ on: Bool) {
+        queue.async {
+            guard on else { self.reapplyExposure(); return }
+            guard let device = self.device, device.isExposureModeSupported(.locked) else {
+                self.report("このレンズでは露出をロックできません"); return
+            }
+            do {
+                try device.lockForConfiguration()
+                device.exposureMode = .locked
+                device.unlockForConfiguration()
+                DispatchQueue.main.async { self.exposureHeld = true }
+            } catch { self.report("露出をロックできませんでした") }
+        }
     }
 
     func setBias(_ v: Double) {
@@ -530,10 +586,15 @@ final class Camera: NSObject, ObservableObject {
 
     /// point は表示映像の左上原点 0...1
     func focus(at point: CGPoint) {
-        focusLocked = false
+        guard !focusLocked else { return }   // ロック中はタップで動かさない
         queue.async {
             guard let device = self.device, (try? device.lockForConfiguration()) != nil else { return }
             defer { device.unlockForConfiguration() }
+            if device.position == .front {
+                // 鏡写しのため位置の指定はせず、自動で合わせ直す
+                if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
+                return
+            }
             let p: CGPoint
             switch self.previewAngle {
             case 90: p = CGPoint(x: point.y, y: 1 - point.x)
@@ -554,6 +615,17 @@ final class Camera: NSObject, ObservableObject {
         }
     }
 
+    /// 約1秒かけて指定の倍率へ滑らかに動かす
+    func zoom(to factor: Double) {
+        let limit = ranges.maxZoom
+        configure { d in
+            let target = min(max(CGFloat(factor), d.minAvailableVideoZoomFactor), CGFloat(limit))
+            let steps = abs(log2(Double(target / d.videoZoomFactor)))
+            guard steps > 0.01 else { return }
+            d.ramp(toVideoZoomFactor: target, withRate: Float(max(steps, 0.3)))
+        }
+    }
+
     /// 押している間だけ滑らかにズームする。0で停止。
     func zoomDrive(_ direction: Int) {
         let limit = ranges.maxZoom
@@ -567,7 +639,7 @@ final class Camera: NSObject, ObservableObject {
     /// ホイール1刻みぶんのズーム
     func zoomStep(_ direction: Int) {
         configure { d in
-            let limit = min(d.maxAvailableVideoZoomFactor, 10)
+            let limit = min(d.maxAvailableVideoZoomFactor, 30)
             let next = d.videoZoomFactor * pow(1.03, CGFloat(direction))
             d.videoZoomFactor = min(max(next, d.minAvailableVideoZoomFactor), limit)
         }
@@ -577,7 +649,7 @@ final class Camera: NSObject, ObservableObject {
 
     func setInterfaceAngle(_ angle: CGFloat) {
         queue.async {
-            guard self.previewAngle != angle, !self.movie.isRecording else { return }
+            guard self.previewAngle != angle || self.coordinator != nil, !self.movie.isRecording else { return }
             self.previewAngle = angle
             self.rotateConnections()
         }
@@ -585,9 +657,15 @@ final class Camera: NSObject, ObservableObject {
 
     private func rotateConnections() {
         guard !movie.isRecording else { return }
+        let rotation = coordinator?.videoRotationAngleForHorizonLevelCapture ?? previewAngle
         for connection in [movie.connection(with: .video), frames.connection(with: .video)].compactMap({ $0 })
-        where connection.isVideoRotationAngleSupported(previewAngle) {
-            connection.videoRotationAngle = previewAngle
+        where connection.isVideoRotationAngleSupported(rotation) {
+            connection.videoRotationAngle = rotation
+        }
+        // フロントは画面だけ鏡写しにし、録画はそのままの向きで残す
+        if let preview = frames.connection(with: .video), preview.isVideoMirroringSupported {
+            preview.automaticallyAdjustsVideoMirroring = false
+            preview.isVideoMirrored = coordinator != nil
         }
     }
 
@@ -628,6 +706,16 @@ final class Camera: NSObject, ObservableObject {
             r.iso = Double(d.iso)
             r.focus = Double(d.lensPosition)
             r.zoom = Double(d.videoZoomFactor)
+            var gains = d.deviceWhiteBalanceGains
+            let top = d.maxWhiteBalanceGain
+            gains.redGain = min(max(gains.redGain, 1), top)
+            gains.greenGain = min(max(gains.greenGain, 1), top)
+            gains.blueGain = min(max(gains.blueGain, 1), top)
+            let white = d.temperatureAndTintValues(for: gains)
+            if white.temperature.isFinite, white.tint.isFinite {
+                r.kelvin = (Double(white.temperature) / 10).rounded() * 10
+                r.tint = Double(white.tint).rounded()
+            }
             r.variableAperture = d.activeFormat.minLensAperture < d.activeFormat.maxLensAperture
             r.levels = self.movie.connection(with: .audio)?.audioChannels.map(\.averagePowerLevel) ?? []
             let next = r
@@ -724,10 +812,12 @@ final class Camera: NSObject, ObservableObject {
         }
         lost = 0
         let text = label
+        let sign = trackSign
         DispatchQueue.main.async {
             self.trackBox = found
             self.trackNote = text
-            self.onTrack?(CGPoint(x: found.midX - 0.5, y: 0.5 - found.midY), self.readout.zoom)
+            self.onTrack?(CGPoint(x: (found.midX - 0.5) * sign, y: (0.5 - found.midY) * sign),
+                          max(1, self.readout.zoom * self.lens.millimeters / 24))
         }
     }
 

@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum Dial: String, CaseIterable, Identifiable {
-    case aperture = "絞り", shutter = "シャッター", iso = "ISO", bias = "露出補正", white = "色温度", tint = "色かぶり", focus = "ピント"
+    case lens = "レンズ", aperture = "絞り", shutter = "シャッター", iso = "ISO", bias = "露出補正", white = "色温度", tint = "色かぶり", focus = "ピント"
     var id: String { rawValue }
 }
 
@@ -107,6 +107,10 @@ struct CameraScreen: View {
             guard hypot(g.translation.width, g.translation.height) < 10, video.contains(g.location) else { return }
             let p = CGPoint(x: (g.location.x - video.minX) / video.width, y: (g.location.y - video.minY) / video.height)
             if gimbal.trackingEnabled { camera.track(at: p) }
+            if camera.focusLocked {
+                if !gimbal.trackingEnabled { camera.message = "ピントはロック中です" }
+                return
+            }
             camera.focus(at: p)
             focusMark = g.location
             let mark = g.location
@@ -161,7 +165,6 @@ struct CameraScreen: View {
 
     private var landscape: some View {
         HStack(spacing: 0) {
-            VStack(spacing: 14) { lensButtons }.padding(.leading, 12)
             VStack(spacing: 8) {
                 topBar
                 Spacer()
@@ -185,7 +188,7 @@ struct CameraScreen: View {
         VStack(spacing: 10) {
             topBar
             Spacer()
-            HStack(spacing: 12) { lensButtons; Spacer(); zoomButton(-1)
+            HStack(spacing: 12) { Spacer(); zoomButton(-1)
                 Text(String(format: "%.1f×", camera.readout.zoom)).font(.caption.monospacedDigit())
                 zoomButton(1) }
             dialPanel
@@ -230,17 +233,50 @@ struct CameraScreen: View {
         return String(format: "%02d:%02d:%02d:%02d", s / 3600, s / 60 % 60, s % 60, frame)
     }
 
-    private var lensButtons: some View {
-        ForEach(Lens.all) { l in
-            Button { camera.select(l) } label: {
-                Text(l.name).font(.system(size: 13, weight: .semibold))
-                    .frame(width: 44, height: 44)
-                    .background(.black.opacity(0.55), in: Circle())
-                    .foregroundStyle(l == camera.lens ? Color.amber : .white)
+    /// 上段は倍率、下段はレンズ。fの付いたレンズは絞りを動かせる。
+    private var lensPanel: some View {
+        VStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach([1.0, 2, 4, 8, 15].filter { camera.lens.zoom * $0 <= camera.ranges.maxZoom + 0.01 }, id: \.self) { z in
+                        let on = abs(camera.readout.zoom / (camera.lens.zoom * z) - 1) < 0.03
+                        Button { camera.zoom(to: camera.lens.zoom * z) } label: {
+                            Text(String(format: "%g×", z)).font(.system(size: 17, weight: .bold))
+                                .frame(width: 54, height: 44)
+                                .background(on ? Color.blue : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+                                .foregroundStyle(Color.white)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
-            .disabled(camera.isRecording)
-            .accessibilityLabel("レンズ \(l.name)")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) { ForEach(Lens.all) { lensChoice($0) } }
+            }
         }
+        .padding(8)
+        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 12))
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func lensChoice(_ l: Lens) -> some View {
+        let on = l == camera.lens
+        let blocked = camera.isRecording && !l.sharesCamera(with: camera.lens)
+        return Button { camera.select(l) } label: {
+            VStack(spacing: 3) {
+                HStack(alignment: .bottom, spacing: 1) {
+                    Image(systemName: l.isFront ? "person.crop.square" : "camera.aperture").font(.system(size: 19))
+                    if l.hasIris { Text("f").font(.system(size: 13, weight: .bold).italic()) }
+                }
+                Text(l.name).font(.system(size: 12, weight: .semibold))
+            }
+            .frame(width: 60, height: 52)
+            .background(on ? Color.blue : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+            .foregroundStyle(Color.white.opacity(blocked ? 0.3 : 1))
+        }
+        .buttonStyle(.plain)
+        .disabled(blocked)
+        .accessibilityLabel("レンズ \(l.name)")
     }
 
     private func zoomButton(_ direction: Int) -> some View {
@@ -249,7 +285,31 @@ struct CameraScreen: View {
         }
     }
 
+    private func lockButton(_ name: String, locked: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 2) {
+                Image(systemName: locked ? "lock.fill" : "lock.open").font(.system(size: 16))
+                Text(name).font(.system(size: 9, weight: .semibold))
+            }
+            .frame(width: 42, height: 42)
+            .background(locked ? Color.amber : Color.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+            .foregroundStyle(locked ? Color.black : Color.white)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(locked ? "\(name)のロックを解除" : "\(name)をロック")
+    }
+
     private var toolButtons: some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 6) {
+                lockButton("露出", locked: camera.exposureHeld) { camera.holdExposure(!camera.exposureHeld) }
+                lockButton("ピント", locked: camera.focusLocked) { camera.setFocus(camera.focusLocked ? nil : camera.readout.focus) }
+            }
+            menuButtons
+        }
+    }
+
+    private var menuButtons: some View {
         HStack(spacing: 6) {
             Button {
                 if gimbal.canSend { gimbal.trackingEnabled.toggle() }
@@ -275,7 +335,13 @@ struct CameraScreen: View {
                 ForEach(Dial.allCases) { d in
                     Button { withAnimation(.snappy) { dial = dial == d ? nil : d } } label: {
                         VStack(spacing: 1) {
-                            Text(d.rawValue).font(.system(size: 10)).foregroundStyle(.white.opacity(0.7))
+                            HStack(spacing: 3) {
+                                Text(d.rawValue).font(.system(size: 10)).foregroundStyle(.white.opacity(0.7))
+                                if d != .bias && d != .lens && !manual(d) {
+                                    Text("A").font(.system(size: 9, weight: .bold)).padding(.horizontal, 3)
+                                        .background(Color.blue, in: RoundedRectangle(cornerRadius: 3))
+                                }
+                            }
                             Text(text(d)).font(.system(size: 15, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(manual(d) ? Color.amber : .white)
                         }
@@ -291,12 +357,13 @@ struct CameraScreen: View {
 
     private func manual(_ d: Dial) -> Bool {
         switch d {
+        case .lens: return false
         case .aperture: return camera.locks.contains(.aperture)
         case .shutter: return camera.locks.contains(.shutter)
         case .iso: return camera.locks.contains(.iso)
         case .bias: return camera.bias != 0
         case .white: return camera.kelvin != nil
-        case .tint: return camera.kelvin != nil && camera.tint != 0
+        case .tint: return camera.kelvin != nil
         case .focus: return camera.focusLocked
         }
     }
@@ -304,30 +371,30 @@ struct CameraScreen: View {
     private func text(_ d: Dial) -> String {
         let r = camera.readout
         switch d {
+        case .lens: return camera.lens.isFront ? "フロント" : "\(Int((camera.lens.millimeters * r.zoom).rounded()))mm"
         case .aperture: return String(format: "f/%.2f", r.aperture)
         case .shutter:
             if let a = camera.shutterAngle { return String(format: "%g°", a) }
             return r.seconds > 0 ? "1/\(Int((1 / r.seconds).rounded()))" : "–"
         case .iso: return "\(Int(r.iso.rounded()))"
         case .bias: return String(format: "%+.1f", camera.bias)
-        case .white: return camera.kelvin.map { "\(Int($0))K" } ?? "オート"
-        case .tint: return "\(Int(camera.tint))"
-        case .focus: return camera.focusLocked ? String(format: "%.2f", r.focus) : "オート"
+        case .white: return "\(Int(camera.kelvin ?? r.kelvin))K"
+        case .tint: return "\(Int(camera.kelvin == nil ? r.tint : camera.tint))"
+        case .focus: return String(format: "%.2f", r.focus)
         }
     }
 
     @ViewBuilder private var dialPanel: some View {
         if let dial {
-            if dial == .aperture && !camera.readout.variableAperture {
-                Text("絞りを動かせるのは1×レンズだけです").font(.footnote).padding(10)
+            if dial == .lens {
+                lensPanel
+            } else if dial == .aperture && !camera.readout.variableAperture {
+                Text("絞りを動かせるのは24mmと48mmだけです").font(.footnote).padding(10)
                     .background(.black.opacity(0.6), in: Capsule())
             } else {
                 HStack(spacing: 12) {
                     ruler(dial)
-                    Button("オート") { reset(dial) }
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(manual(dial) ? Color.amber : .white.opacity(0.5))
-                        .frame(minWidth: 52, minHeight: 44)
+                    autoButton(dial)
                 }
                 .padding(.horizontal, 12)
                 .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 12))
@@ -335,8 +402,36 @@ struct CameraScreen: View {
         }
     }
 
+    /// 青=自動。押すと今の値で固定し、もう一度押すと自動に戻る。
+    private func autoButton(_ d: Dial) -> some View {
+        let isAuto = d != .bias && !manual(d)
+        return Button { isAuto ? lock(d) : reset(d) } label: {
+            Text(d == .bias ? "リセット" : "自動")
+                .font(.system(size: 14, weight: .bold))
+                .frame(minWidth: 60, minHeight: 44)
+                .background(isAuto ? Color.blue : Color.white.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
+                .foregroundStyle(Color.white)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(d == .bias ? "露出補正をリセット" : isAuto ? "\(d.rawValue)を今の値で固定" : "\(d.rawValue)を自動に戻す")
+    }
+
+    private func lock(_ d: Dial) {
+        let r = camera.readout
+        switch d {
+        case .lens: break
+        case .aperture: camera.setExposure(.aperture, r.aperture)
+        case .shutter: camera.setExposure(.shutter, r.seconds)
+        case .iso: camera.setExposure(.iso, r.iso)
+        case .bias: break
+        case .white, .tint: camera.setWhiteBalance(r.kelvin, tint: r.tint)
+        case .focus: camera.setFocus(r.focus)
+        }
+    }
+
     private func values(_ d: Dial) -> [Double] {
         switch d {
+        case .lens: return []
         case .aperture: return camera.ranges.apertures
         case .shutter:
             if speedInAngle { return Scale.angles }
@@ -354,12 +449,13 @@ struct CameraScreen: View {
     private func current(_ d: Dial) -> Double {
         let r = camera.readout
         switch d {
+        case .lens: return 1
         case .aperture: return r.aperture
         case .shutter: return speedInAngle ? (camera.shutterAngle ?? r.seconds * camera.settings.rate.fps * 360) : r.seconds
         case .iso: return r.iso
         case .bias: return camera.bias
-        case .white: return camera.kelvin ?? 5600
-        case .tint: return camera.tint
+        case .white: return camera.kelvin ?? r.kelvin
+        case .tint: return camera.kelvin == nil ? r.tint : camera.tint
         case .focus: return r.focus
         }
     }
@@ -379,20 +475,22 @@ struct CameraScreen: View {
 
     private func set(_ d: Dial, _ v: Double) {
         switch d {
+        case .lens: break
         case .aperture: camera.setExposure(.aperture, v)
         case .shutter:
             if speedInAngle { camera.setExposure(.shutter, Scale.seconds(angle: v, fps: camera.settings.rate.fps), angle: v) }
             else { camera.setExposure(.shutter, v) }
         case .iso: camera.setExposure(.iso, v)
         case .bias: camera.setBias(v)
-        case .white: camera.setWhiteBalance(v, tint: camera.tint)
-        case .tint: camera.setWhiteBalance(camera.kelvin ?? 5600, tint: v)
+        case .white: camera.setWhiteBalance(v, tint: camera.kelvin == nil ? camera.readout.tint : camera.tint)
+        case .tint: camera.setWhiteBalance(camera.kelvin ?? camera.readout.kelvin, tint: v)
         case .focus: camera.setFocus(v)
         }
     }
 
     private func reset(_ d: Dial) {
         switch d {
+        case .lens: break
         case .aperture: camera.setExposure(.aperture, nil)
         case .shutter: camera.setExposure(.shutter, nil)
         case .iso: camera.setExposure(.iso, nil)
