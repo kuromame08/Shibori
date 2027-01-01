@@ -1,0 +1,37 @@
+workflows:
+  shibori:
+    name: Build IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: 27.3
+    scripts:
+      - name: Logic tests
+        script: |
+          #!/bin/bash
+          set -eo pipefail
+          xcrun swiftc -swift-version 5 Sources/Logic.swift Tests/main.swift -o /tmp/logic-tests
+          /tmp/logic-tests
+      - name: Generate project
+        script: |
+          #!/bin/bash
+          set -eo pipefail
+          brew install xcodegen
+          xcodegen generate
+      - name: Build
+        script: |
+          #!/bin/bash
+          set -eo pipefail
+          xcodebuild -project Shibori.xcodeproj -scheme Shibori -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build 2>&1 | tee build.log
+      - name: Package IPA
+        script: |
+          #!/bin/bash
+          set -eo pipefail
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/Shibori.app Payload/
+          zip -qry Shibori.ipa Payload
+    artifacts:
+      - Shibori.ipa
+      - build.log
