@@ -76,6 +76,17 @@ for n in 0..<20 {
 let mm = mixed.result()
 check(mm?.direction(of: handle(0x01, 0x03)) == 1 && mm?.direction(of: handle(0x01, 0x18)) == -1, "回しすぎが混ざったホイールの学習")
 
+var push = ButtonLearner()
+for _ in 0..<12 { push.add(handle(0x01), pressing: false) }
+for _ in 0..<4 {
+    for _ in 0..<3 { push.add(handle(0x01, 0, 0x10), pressing: true) }
+    for _ in 0..<5 { push.add(handle(0x01), pressing: true) }
+}
+let pm = push.result()
+check(pm?.offset == 6 && pm?.mask == 0x10 && pm?.isPressed(handle(0x01, 0, 0x10)) == true && pm?.isPressed(handle(0x01)) == false, "押し込みの学習")
+check(Rotation.next(after: "24mm", in: ["13mm", "24mm", "100mm"]) == "100mm" && Rotation.next(after: "100mm", in: ["13mm", "24mm", "100mm"]) == "13mm"
+      && Rotation.next(after: "48mm", in: ["13mm", "24mm"]) == "13mm" && Rotation.next(after: "24mm", in: ["24mm"]) == nil, "レンズの順送り")
+
 var changes = ChangeLog()
 for _ in 0..<5 { changes.add(handle(0x01), phase: "none", time: 0) }
 changes.add(handle(0x01, 0, 0x08), phase: "none", time: 1)
