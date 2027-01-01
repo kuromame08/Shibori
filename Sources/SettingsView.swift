@@ -9,6 +9,7 @@ struct SettingsView: View {
     @Binding var speedInAngle: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var importing = false
+    @AppStorage("lensCycle") private var lensCycle = "13mm,24mm,100mm"
     @State private var lutName: String?
     @State private var lutError: String?
 
@@ -16,6 +17,7 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 gimbalSection
+                cycleSection
                 recordSection
                 monitorSection
                 guideSection
@@ -43,6 +45,22 @@ struct SettingsView: View {
         }
         .disabled(camera.isRecording)
     }
+
+    private var cycleSection: some View {
+        Section {
+            ForEach(Lens.all) { l in
+                Toggle(l.name, isOn: Binding(get: { cycle.contains(l.name) }, set: { on in
+                    var names = cycle
+                    if on { names.insert(l.name) } else { names.remove(l.name) }
+                    lensCycle = Lens.all.map(\.name).filter { names.contains($0) }.joined(separator: ",")
+                }))
+            }
+        } header: { Text("ホイール押し込みで切り替えるレンズ") } footer: {
+            Text("押すたびに、オンのレンズを上から順に切り替えます。録画中は、同じカメラを使う24mmと48mm、100mmと200mmの間だけで切り替わります。")
+        }
+    }
+
+    private var cycle: Set<String> { Set(lensCycle.split(separator: ",").map(String.init)) }
 
     private var monitorSection: some View {
         Section {
@@ -108,7 +126,10 @@ struct SettingsView: View {
 
     @ViewBuilder private var learning: some View {
         switch gimbal.learnStep {
-        case .none: Button(gimbal.mapping == nil ? "ホイールを覚えさせる" : "ホイールを覚え直す") { gimbal.learn() }
+        case .none:
+            Button(gimbal.mapping == nil ? "ホイールを覚えさせる" : "ホイールを覚え直す") { gimbal.learn() }
+            Button(gimbal.button == nil ? "ホイールの押し込みを覚えさせる" : "押し込みを覚え直す") { gimbal.learnButton() }
+        case .press: Text("回さずに、ホイールを1秒おきに押してください（5回以上）").foregroundStyle(.orange)
         case .idle: Text("何も触らずに待ってください…").foregroundStyle(.orange)
         case .tele: Text("ホイールを望遠側へ回し続けてください").foregroundStyle(.orange)
         case .pause: Text("いったん手を離してください…").foregroundStyle(.orange)

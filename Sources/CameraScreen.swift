@@ -25,6 +25,7 @@ struct CameraScreen: View {
     @State private var pinchStart: Double?
     @State private var focusMark: CGPoint?
     @State private var speedInAngle = true
+    @AppStorage("lensCycle") private var lensCycle = "13mm,24mm,100mm"
 
     var body: some View {
         GeometryReader { geo in
@@ -60,6 +61,7 @@ struct CameraScreen: View {
             camera.onTrack = { gimbal.aim($0, zoom: $1) }
             gimbal.onWheel = { camera.zoomStep($0) }
             gimbal.onZoomDrive = { camera.zoomDrive($0) }
+            gimbal.onPress = { cycleLens() }
             gimbal.onRecordButton = { camera.toggleRecording() }
             gimbal.onTrigger = {
                 guard gimbal.canSend else { return }
@@ -257,6 +259,18 @@ struct CameraScreen: View {
         .padding(8)
         .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 12))
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// 設定で選んだレンズを順番に切り替える。録画中は同じカメラのレンズだけを回る。
+    private func cycleLens() {
+        let chosen = lensCycle.split(separator: ",").map(String.init)
+        let list = Lens.all.filter { chosen.contains($0.name) && (!camera.isRecording || $0.sharesCamera(with: camera.lens)) }
+        guard let name = Rotation.next(after: camera.lens.name, in: list.map(\.name)),
+              let next = list.first(where: { $0.name == name }), next != camera.lens else {
+            camera.message = camera.isRecording ? "録画中に切り替えられるレンズがありません" : "設定で、切り替えるレンズを2つ以上選んでください"
+            return
+        }
+        camera.select(next)
     }
 
     private func lensChoice(_ l: Lens) -> some View {

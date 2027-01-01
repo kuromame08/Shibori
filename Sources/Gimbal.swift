@@ -4,13 +4,14 @@ import Foundation
 /// Osmo Mobile 7P とのBluetooth通信。DJI公式の仕様ではない。
 final class Gimbal: NSObject, ObservableObject {
     enum Status: Equatable { case off, searching, connecting, connected, failed(String) }
-    enum LearnStep: Equatable { case none, idle, tele, pause, wide }
+    enum LearnStep: Equatable { case none, idle, tele, pause, wide, press }
 
     @Published private(set) var status = Status.off
     @Published private(set) var name = ""
     @Published private(set) var frameCount = 0
     @Published private(set) var byteCount = 0
     @Published private(set) var mapping: WheelMapping?
+    @Published private(set) var button: ButtonMapping?
     @Published private(set) var learnStep = LearnStep.none
     @Published private(set) var learnResult: String?
     /// 画面の再描画を増やさないよう、変更は通知しない
@@ -30,6 +31,8 @@ final class Gimbal: NSObject, ObservableObject {
     var onWheel: ((Int) -> Void)?
     /// 1=望遠へ動かし続ける、-1=広角へ、0=停止
     var onZoomDrive: ((Int) -> Void)?
+    /// ホイールを押し込んだとき
+    var onPress: (() -> Void)?
     var onRecordButton: (() -> Void)?
     var onTrigger: (() -> Void)?
     /// 検算の合うデータを受信できたときだけ命令を送る。
@@ -42,6 +45,9 @@ final class Gimbal: NSObject, ObservableObject {
     private var totals = (bytes: 0, frames: 0)
     private var lastPublish = Date.distantPast
     private var learner = WheelLearner()
+    private var buttonLearner = ButtonLearner()
+    private var wasPressed = false
+    private var lastPress = Date.distantPast
     private var sequence: UInt16 = 0
     private var target: (yaw: Double, pitch: Double) = (0, 0)
     private var lastTarget = Date.distantPast
@@ -54,6 +60,7 @@ final class Gimbal: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        if let d = UserDefaults.standard.data(forKey: "button") { button = try? JSONDecoder().decode(ButtonMapping.self, from: d) }
         if let d = UserDefaults.standard.data(forKey: "wheel") { mapping = try? JSONDecoder().decode(WheelMapping.self, from: d) }
     }
 
@@ -142,12 +149,34 @@ final class Gimbal: NSObject, ObservableObject {
         }
     }
 
+    func learnButton() {
+        buttonLearner = ButtonLearner()
+        learner = WheelLearner()
+        learnResult = nil
+        learnStep = .idle
+        note("押し込みの学習開始")
+        advance(after: 3, to: .press)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 11) { [weak self] in
+            guard let self, self.learnStep == .press else { return }
+            self.learnStep = .none
+            if let found = self.buttonLearner.result() {
+                self.button = found
+                if let d = try? JSONEncoder().encode(found) { UserDefaults.standard.set(d, forKey: "button") }
+                self.note("押し込みの学習成功 \(found)")
+                self.learnResult = "押し込みを覚えました。押すとレンズが切り替わります"
+            } else {
+                self.note("押し込みの学習失敗")
+                self.learnResult = "押し込みの信号を見つけられませんでした。受信ログを送ってください"
+            }
+        }
+    }
+
     /// 受信ログに出来事を書き足す
     func note(_ text: String) { changes.note("# " + text, time: Date().timeIntervalSince(launched)) }
 
     var logText: String {
         let type = gimbalType.map { String(format: "0x%02X", $0) } ?? "不明"
-        return "Shibori 0.1.2 / 機種 \(type) / 受信 \(totals.bytes)バイト \(totals.frames)件 / 破損 \(parser.badFrames)件\n"
+        return "Shibori 0.1.3 / 機種 \(type) / 受信 \(totals.bytes)バイト \(totals.frames)件 / 破損 \(parser.badFrames)件\n"
             + "左右反転 \(invertYaw) 上下反転 \(invertPitch) ボタン \(useButtons)\n"
             + changes.lines.joined(separator: "\n")
     }
@@ -166,13 +195,23 @@ final class Gimbal: NSObject, ObservableObject {
             changes.add(f, phase: "\(learnStep)", time: Date().timeIntervalSince(launched))
             switch learnStep {
             case .pause: break
-            case .idle: learner.add(f, phase: .idle)
+            case .idle:
+                learner.add(f, phase: .idle)
+                buttonLearner.add(f, pressing: false)
+            case .press: buttonLearner.add(f, pressing: true)
             case .tele: learner.add(f, phase: .tele)
             case .wide: learner.add(f, phase: .wide)
             case .none:
                 if f.commandSet == 0x04, f.command == 0x1C, let type = f.payload.first, type != gimbalType {
                     gimbalType = type
                     if type == HandleReport.om7Type { useButtons = true }
+                }
+                if let now = button?.isPressed(f) {
+                    if now, !wasPressed, Date().timeIntervalSince(lastPress) > 0.3 {
+                        lastPress = Date()
+                        onPress?()
+                    }
+                    wasPressed = now
                 }
                 if let d = mapping?.direction(of: f) { onWheel?(d) }
                 if useButtons, let report = HandleReport(f) { handle(report) }

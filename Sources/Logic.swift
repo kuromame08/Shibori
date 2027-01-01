@@ -285,6 +285,80 @@ struct WheelLearner {
     }
 }
 
+// MARK: - ボタンの学習
+
+struct ButtonMapping: Codable, Equatable {
+    var commandSet: UInt8
+    var command: UInt8
+    var length: Int
+    var offset: Int
+    var rest: UInt8
+    /// 押している間だけ変わるビット
+    var mask: UInt8
+
+    /// 対象のメッセージでなければ nil
+    func isPressed(_ f: DUMLFrame) -> Bool? {
+        guard f.commandSet == commandSet, f.command == command, f.payload.count == length else { return nil }
+        return (f.payload[offset] ^ rest) & mask == mask
+    }
+}
+
+/// 「触らない→何度か押す」の記録から、押すたびに変わって戻るビットを探す。
+struct ButtonLearner {
+    private struct Key: Hashable { var set: UInt8; var command: UInt8; var length: Int }
+    private var idle: [Key: [[UInt8]]] = [:]
+    private var pressed: [Key: [[UInt8]]] = [:]
+
+    mutating func add(_ f: DUMLFrame, pressing: Bool) {
+        guard f.flags & 0x80 == 0 else { return }
+        let key = Key(set: f.commandSet, command: f.command, length: f.payload.count)
+        if pressing { pressed[key, default: []].append(f.payload) } else { idle[key, default: []].append(f.payload) }
+    }
+
+    func result() -> ButtonMapping? {
+        var best: (mapping: ButtonMapping, score: Int)?
+        for (key, list) in pressed {
+            if (key.set == 0x04 && key.command == 0x05) || (key.set == 0x05 && key.command == 0x06) { continue }
+            let quiet = idle[key] ?? []
+            if !quiet.isEmpty && quiet.count < 10 { continue }
+            let first = key.set == 0x04 && key.command == 0x57 && key.length >= 7 ? 4 : 0
+            for i in stride(from: first, to: key.length, by: 1) {
+                let restValues = Set(quiet.map { $0[i] })
+                guard restValues.count <= 1 else { continue }
+                let rest = restValues.first ?? 0
+                for bit in 0..<8 {
+                    let mask = UInt8(1) << UInt8(bit)
+                    var presses = 0
+                    var held = 0
+                    var before = false
+                    for p in list {
+                        let on = (p[i] ^ rest) & mask != 0
+                        if on { held += 1 }
+                        if on && !before { presses += 1 }
+                        before = on
+                    }
+                    // 1回だけの変化は偶然と区別できない
+                    guard presses >= 2 else { continue }
+                    let score = presses * 1000 + min(held, 999)
+                    if score > (best?.score ?? 0) {
+                        best = (ButtonMapping(commandSet: key.set, command: key.command, length: key.length,
+                                              offset: i, rest: rest, mask: mask), score)
+                    }
+                }
+            }
+        }
+        return best?.mapping
+    }
+}
+
+enum Rotation {
+    /// 順番に並んだ候補から、今の次を返す。今が候補にないときは先頭。
+    static func next(after current: String, in list: [String]) -> String? {
+        guard let i = list.firstIndex(of: current) else { return list.first }
+        return list.count > 1 ? list[(i + 1) % list.count] : nil
+    }
+}
+
 /// 受信ログ。同じ内容の繰り返しは省き、変化したときだけ残す。
 struct ChangeLog {
     private struct Key: Hashable { var sender: UInt8; var set: UInt8; var command: UInt8; var length: Int }
