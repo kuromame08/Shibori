@@ -93,12 +93,13 @@ struct SettingsView: View {
                 learning
                 Toggle("録画ボタンと引き金を使う", isOn: $gimbal.useButtons)
                 Button("首振りテスト（1秒だけ右へ）") { gimbal.nudge() }.disabled(!gimbal.canSend)
+                Button("首振りテスト（1秒だけ上へ）") { gimbal.nudge(up: true) }.disabled(!gimbal.canSend)
                 Toggle("被写体を追尾", isOn: $gimbal.trackingEnabled).disabled(!gimbal.canSend)
                 Toggle("左右を反転", isOn: $gimbal.invertYaw)
                 Toggle("上下を反転", isOn: $gimbal.invertPitch)
             }
-            if !gimbal.log.isEmpty {
-                ShareLink("受信ログを共有", item: gimbal.log.joined(separator: "\n"))
+            if gimbal.hasLog {
+                ShareLink("受信ログを共有", item: gimbal.logText)
             }
         } header: { Text("Osmo Mobile 7P") } footer: {
             Text("DJI Mimoを終了してから接続してください。追尾中は多機能モジュールの追尾をオフにします。両方が動くと首振りがぶつかります。")
@@ -110,6 +111,7 @@ struct SettingsView: View {
         case .none: Button(gimbal.mapping == nil ? "ホイールを覚えさせる" : "ホイールを覚え直す") { gimbal.learn() }
         case .idle: Text("何も触らずに待ってください…").foregroundStyle(.orange)
         case .tele: Text("ホイールを望遠側へ回し続けてください").foregroundStyle(.orange)
+        case .pause: Text("いったん手を離してください…").foregroundStyle(.orange)
         case .wide: Text("ホイールを広角側へ回し続けてください").foregroundStyle(.orange)
         }
         if let result = gimbal.learnResult { Text(result).font(.footnote) }

@@ -39,6 +39,13 @@ struct CameraScreen: View {
                 } else if camera.isRecording {
                     VStack { timecode; Spacer() }.padding(.top, 8)
                 }
+                if gimbal.trackingEnabled {
+                    Text(camera.trackNote.isEmpty ? "追う相手をタップしてください" : camera.trackNote)
+                        .font(.caption.bold()).padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(.black.opacity(0.6), in: Capsule()).foregroundStyle(.green)
+                        .frame(maxHeight: .infinity, alignment: .top).padding(.top, 64)
+                        .allowsHitTesting(false)
+                }
                 if let text = camera.message { toast(text) }
             }
         }
@@ -63,6 +70,10 @@ struct CameraScreen: View {
         }
         .onChange(of: assist) { _, v in camera.renderer.assist = v }
         .onChange(of: gimbal.trackingEnabled) { _, on in if !on { camera.stopTracking() } }
+        .onChange(of: camera.trackNote) { old, now in
+            // 数字だけの変化は記録しない
+            if now.prefix(5) != old.prefix(5) { gimbal.note("追尾状態 " + now) }
+        }
         .onChange(of: gimbal.notice) { _, text in
             if let text { camera.message = text; gimbal.notice = nil }
         }

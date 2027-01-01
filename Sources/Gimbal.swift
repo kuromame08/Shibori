@@ -4,7 +4,7 @@ import Foundation
 /// Osmo Mobile 7P とのBluetooth通信。DJI公式の仕様ではない。
 final class Gimbal: NSObject, ObservableObject {
     enum Status: Equatable { case off, searching, connecting, connected, failed(String) }
-    enum LearnStep: Equatable { case none, idle, tele, wide }
+    enum LearnStep: Equatable { case none, idle, tele, pause, wide }
 
     @Published private(set) var status = Status.off
     @Published private(set) var name = ""
@@ -14,7 +14,10 @@ final class Gimbal: NSObject, ObservableObject {
     @Published private(set) var learnStep = LearnStep.none
     @Published private(set) var learnResult: String?
     /// 画面の再描画を増やさないよう、変更は通知しない
-    private(set) var log: [String] = []
+    private var changes = ChangeLog()
+    private let launched = Date()
+    private var lastTrackNote = Date.distantPast
+    @Published private(set) var hasLog = false
     @Published var trackingEnabled = false { didSet { if !trackingEnabled { halt() } } }
     @Published var invertYaw = UserDefaults.standard.bool(forKey: "invertYaw") { didSet { UserDefaults.standard.set(invertYaw, forKey: "invertYaw") } }
     @Published var invertPitch = UserDefaults.standard.bool(forKey: "invertPitch") { didSet { UserDefaults.standard.set(invertPitch, forKey: "invertPitch") } }
@@ -118,21 +121,35 @@ final class Gimbal: NSObject, ObservableObject {
         learner = WheelLearner()
         learnResult = nil
         learnStep = .idle
+        note("学習開始")
         advance(after: 3, to: .tele)
-        advance(after: 8, to: .wide)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 13) { [weak self] in
+        advance(after: 9, to: .pause)
+        advance(after: 11, to: .wide)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 17) { [weak self] in
             guard let self, self.learnStep == .wide else { return }
             self.learnStep = .none
             if let found = self.learner.result() {
                 self.mapping = found
                 if let d = try? JSONEncoder().encode(found) { UserDefaults.standard.set(d, forKey: "wheel") }
                 self.learnResult = "ホイールを覚えました。回すとズームします"
+                self.note("学習成功 \(found)")
             } else {
+                self.note("学習失敗")
                 self.learnResult = self.frameCount == 0
                     ? "ジンバルからデータが届いていません"
                     : "ホイールの信号を見つけられませんでした。受信ログを送ってください"
             }
         }
+    }
+
+    /// 受信ログに出来事を書き足す
+    func note(_ text: String) { changes.note("# " + text, time: Date().timeIntervalSince(launched)) }
+
+    var logText: String {
+        let type = gimbalType.map { String(format: "0x%02X", $0) } ?? "不明"
+        return "Shibori 0.1.1 / 機種 \(type) / 受信 \(totals.bytes)バイト \(totals.frames)件 / 破損 \(parser.badFrames)件\n"
+            + "左右反転 \(invertYaw) 上下反転 \(invertPitch) ボタン \(useButtons)\n"
+            + changes.lines.joined(separator: "\n")
     }
 
     private func advance(after s: Double, to step: LearnStep) {
@@ -144,11 +161,11 @@ final class Gimbal: NSObject, ObservableObject {
 
     private func received(_ data: Data) {
         totals.bytes += data.count
-        if log.count >= 300 { log.removeFirst(50) }
-        log.append("\(learnStep) " + data.map { String(format: "%02x", $0) }.joined(separator: " "))
         for f in parser.feed([UInt8](data)) {
             totals.frames += 1
+            changes.add(f, phase: "\(learnStep)", time: Date().timeIntervalSince(launched))
             switch learnStep {
+            case .pause: break
             case .idle: learner.add(f, phase: .idle)
             case .tele: learner.add(f, phase: .tele)
             case .wide: learner.add(f, phase: .wide)
@@ -165,6 +182,7 @@ final class Gimbal: NSObject, ObservableObject {
             lastPublish = Date()
             byteCount = totals.bytes
             frameCount = totals.frames
+            if !hasLog { hasLog = true }
         }
     }
 
@@ -199,13 +217,17 @@ final class Gimbal: NSObject, ObservableObject {
             notice = "被写体から離れたため追尾を止めました。設定の「首振りテスト」で向きを確かめてください"
             return
         }
+        if Date().timeIntervalSince(lastTrackNote) > 0.5 {
+            lastTrackNote = Date()
+            note(String(format: "追尾 ずれ %.2f,%.2f 速度 %.0f,%.0f 倍率 %.1f", offset.x, offset.y, yaw, pitch, zoom))
+        }
         drive(yaw: yaw, pitch: pitch)
     }
 
-    /// 動作確認用に1秒だけ右へゆっくり動かす
-    func nudge() {
+    /// 動作確認用に1秒だけ右か上へゆっくり動かす
+    func nudge(up: Bool = false) {
         for i in 0..<10 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.1) { [weak self] in self?.drive(yaw: 8, pitch: 0) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.1) { [weak self] in self?.drive(yaw: up ? 0 : 8, pitch: up ? 8 : 0) }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.halt() }
     }

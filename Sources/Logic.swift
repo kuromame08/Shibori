@@ -181,6 +181,7 @@ struct DUMLParser {
 struct HandleReport: Equatable {
     enum Zoom: Equatable { case teleHold, teleRelease, teleClick, wideHold, wideRelease, wideClick }
     static let om7Type: UInt8 = 0x6A
+    static let om7pType: UInt8 = 0x69
     var record: Bool
     var trigger: Bool
     /// 引き金の2度押しや長押し。ジンバル自身が処理する。
@@ -246,8 +247,9 @@ struct WheelLearner {
         var best: (mapping: WheelMapping, score: Int)?
         for (key, up) in tele {
             guard let down = wide[key] else { continue }
+            // 姿勢と電池の通知は、ホイールと関係なく変わる
+            if (key.set == 0x04 && key.command == 0x05) || (key.set == 0x05 && key.command == 0x06) { continue }
             let idle = samples[.idle]?[key] ?? []
-            // 姿勢や電池など、ゆっくり届く状態通知は安静時の変化を見分けられないので除く
             if !idle.isEmpty && idle.count < 10 { continue }
             // 04/57 の先頭4バイトはジョイスティック
             let first = key.set == 0x04 && key.command == 0x57 && key.length >= 7 ? 4 : 0
@@ -259,19 +261,49 @@ struct WheelLearner {
                 let d = down.map { $0[i] }.filter { $0 != rest }
                 guard !u.isEmpty, !d.isEmpty else { continue }
                 var m = WheelMapping(commandSet: key.set, command: key.command, length: key.length, offset: i, rest: rest)
-                let us = u.map { Int8(bitPattern: $0 &- rest) > 0 }, ds = d.map { Int8(bitPattern: $0 &- rest) > 0 }
+                // 切り替え時の回しすぎが少し混ざっても判定できるよう、多数決にする
+                let up01 = Double(u.filter { Int8(bitPattern: $0 &- rest) > 0 }.count) / Double(u.count)
+                let down01 = Double(d.filter { Int8(bitPattern: $0 &- rest) > 0 }.count) / Double(d.count)
                 var score = min(u.count, d.count) * 2
-                if Set(us).count == 1, Set(ds).count == 1, us[0] != ds[0] {
-                    m.teleIsPositive = us[0]
+                if (up01 >= 0.85 && down01 <= 0.15) || (up01 <= 0.15 && down01 >= 0.85) {
+                    m.teleIsPositive = up01 > 0.5
                     score += 1
-                } else if Set(u).isDisjoint(with: d), Set(u).count <= 4, Set(d).count <= 4 {
-                    m.teleValues = Set(u).sorted()
-                    m.wideValues = Set(d).sorted()
+                } else if Set(u).count <= 8, Set(d).count <= 8 {
+                    // 向きごとに片寄って現れる値だけを使い、両方に出る値は無視する
+                    func share(_ v: UInt8, _ list: [UInt8]) -> Double {
+                        Double(list.filter { $0 == v }.count) / Double(list.count)
+                    }
+                    m.teleValues = Set(u).filter { share($0, u) > 4 * share($0, d) }.sorted()
+                    m.wideValues = Set(d).filter { share($0, d) > 4 * share($0, u) }.sorted()
+                    guard !m.teleValues.isEmpty, !m.wideValues.isEmpty else { continue }
+                    score = min(u.filter { m.teleValues.contains($0) }.count, d.filter { m.wideValues.contains($0) }.count) * 2
                 } else { continue }
                 if score > (best?.score ?? 0) { best = (m, score) }
             }
         }
         return best?.mapping
+    }
+}
+
+/// 受信ログ。同じ内容の繰り返しは省き、変化したときだけ残す。
+struct ChangeLog {
+    private struct Key: Hashable { var sender: UInt8; var set: UInt8; var command: UInt8; var length: Int }
+    private var last: [Key: [UInt8]] = [:]
+    private(set) var lines: [String] = []
+
+    mutating func note(_ text: String, time: Double) {
+        if lines.count >= 1500 { lines.removeFirst(300) }
+        lines.append(String(format: "%7.2f ", time) + text)
+    }
+
+    mutating func add(_ f: DUMLFrame, phase: String, time: Double) {
+        // 姿勢と電池は常に変わるので残さない
+        if (f.commandSet == 0x04 && f.command == 0x05) || (f.commandSet == 0x05 && f.command == 0x06) { return }
+        let key = Key(sender: f.sender, set: f.commandSet, command: f.command, length: f.payload.count)
+        guard last[key] != f.payload else { return }
+        last[key] = f.payload
+        note(phase + String(format: " %02x %02x/%02x ", f.sender, f.commandSet, f.command)
+             + f.payload.map { String(format: "%02x", $0) }.joined(separator: " "), time: time)
     }
 }
 
@@ -299,6 +331,93 @@ struct RunawayGuard {
         guard moving else { reset(); return false }
         if error < best { best = error; since = time }
         guard let since else { self.since = time; return false }
-        return error > best + 0.12 && time - since > 0.6
+        return error > best + 0.2 && time - since > 1.0
+    }
+}
+
+// MARK: - 見た目の模様による追尾
+
+struct GrayImage {
+    var width: Int
+    var height: Int
+    var pixels: [UInt8]
+}
+
+/// タップした周辺の模様を覚え、次のコマで一番似ている場所を探す。人以外の物も追える。
+struct TemplateTracker {
+    let halfWidth: Int
+    let halfHeight: Int
+    private(set) var x: Int
+    private(set) var y: Int
+    private var template: [Float] = []
+    private var misses = 0
+
+    /// 座標は左上原点の 0...1
+    init?(image: GrayImage, centerX: Double, centerY: Double) {
+        let side = max(image.width, image.height) / 16
+        halfWidth = side
+        halfHeight = side
+        guard side >= 4, image.width > side * 4, image.height > side * 4 else { return nil }
+        x = min(max(Int(centerX * Double(image.width)), side), image.width - side - 1)
+        y = min(max(Int(centerY * Double(image.height)), side), image.height - side - 1)
+        template = patch(image, x, y)
+    }
+
+    private func patch(_ image: GrayImage, _ cx: Int, _ cy: Int) -> [Float] {
+        var out: [Float] = []
+        out.reserveCapacity((halfWidth + 1) * (halfHeight + 1))
+        for dy in stride(from: -halfHeight, through: halfHeight, by: 2) {
+            let row = (cy + dy) * image.width + cx
+            for dx in stride(from: -halfWidth, through: halfWidth, by: 2) { out.append(Float(image.pixels[row + dx])) }
+        }
+        return out
+    }
+
+    /// 明るさの違いに影響されない似具合（-1...1）
+    private func similarity(_ a: [Float], _ b: [Float]) -> Float {
+        let n = Float(a.count)
+        var sa: Float = 0, sb: Float = 0
+        for i in a.indices { sa += a[i]; sb += b[i] }
+        let ma = sa / n, mb = sb / n
+        var ab: Float = 0, aa: Float = 0, bb: Float = 0
+        for i in a.indices {
+            let p = a[i] - ma, q = b[i] - mb
+            ab += p * q; aa += p * p; bb += q * q
+        }
+        let d = (aa * bb).squareRoot()
+        return d > n ? ab / d : 0   // 模様のない平らな場所は判定しない
+    }
+
+    /// 見つかれば似具合を返し、x と y を更新する。
+    mutating func update(_ image: GrayImage) -> Float? {
+        // 見失っている間は探す範囲を広げる
+        let radius = halfWidth * (misses > 3 ? 3 : 1)
+        var best: (score: Float, x: Int, y: Int) = (-1, x, y)
+        func search(_ cx: Int, _ cy: Int, _ r: Int, _ step: Int) {
+            for ny in stride(from: cy - r, through: cy + r, by: step) {
+                for nx in stride(from: cx - r, through: cx + r, by: step) {
+                    guard nx >= halfWidth, ny >= halfHeight, nx < image.width - halfWidth, ny < image.height - halfHeight else { continue }
+                    let s = similarity(template, patch(image, nx, ny))
+                    if s > best.score { best = (s, nx, ny) }
+                }
+            }
+        }
+        search(x, y, radius, 3)
+        search(best.x, best.y, 2, 1)
+        guard best.score > 0.5 else { misses += 1; return nil }
+        misses = 0
+        x = best.x
+        y = best.y
+        if best.score > 0.8 {
+            // 見た目の変化に少しずつ合わせる
+            let now = patch(image, x, y)
+            for i in template.indices { template[i] += (now[i] - template[i]) * 0.05 }
+        }
+        return best.score
+    }
+
+    mutating func move(toX nx: Double, y ny: Double, in image: GrayImage) {
+        x = min(max(Int(nx * Double(image.width)), halfWidth), image.width - halfWidth - 1)
+        y = min(max(Int(ny * Double(image.height)), halfHeight), image.height - halfHeight - 1)
     }
 }

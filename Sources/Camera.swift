@@ -125,6 +125,7 @@ final class Camera: NSObject, ObservableObject {
     @Published private(set) var recordStart: Date?
     @Published private(set) var histogram: [Float] = []
     @Published private(set) var freeBytes: Int64 = 0
+    @Published private(set) var trackNote = ""
     @Published private(set) var trackBox: CGRect?   // 左上原点、0...1
     @Published var message: String?
 
@@ -154,6 +155,8 @@ final class Camera: NSObject, ObservableObject {
     private var sequence = VNSequenceRequestHandler()
     private var pendingTap: CGPoint?
     private var lost = 0
+    private var visionMisses = 0
+    private var template: TemplateTracker?
 
     private var timer: Timer?
     private var lastToggle = Date.distantPast
@@ -640,8 +643,9 @@ final class Camera: NSObject, ObservableObject {
     func stopTracking() {
         frameQueue.async {
             self.tracker = nil
+            self.template = nil
             self.pendingTap = nil
-            DispatchQueue.main.async { self.trackBox = nil; self.onTrack?(nil, 1) }
+            DispatchQueue.main.async { self.trackBox = nil; self.trackNote = ""; self.onTrack?(nil, 1) }
         }
     }
 
@@ -659,33 +663,92 @@ final class Camera: NSObject, ObservableObject {
         guard !box.isNull, box.width > 0.01, box.height > 0.01 else { return }
         sequence = VNSequenceRequestHandler()
         let request = VNTrackObjectRequest(detectedObjectObservation: VNDetectedObjectObservation(boundingBox: box))
-        request.trackingLevel = .fast
+        request.trackingLevel = .accurate
         tracker = request
+        template = grayImage(buffer).flatMap { TemplateTracker(image: $0, centerX: box.midX, centerY: 1 - box.midY) }
+        visionMisses = 0
         lost = 0
+        let found = hit != nil
+        DispatchQueue.main.async { self.trackNote = found ? "人を見つけました" : "タップした周辺を追います" }
     }
 
     private func updateTracking(_ buffer: CVPixelBuffer) {
         if let tap = pendingTap { pendingTap = nil; beginTracking(tap, buffer) }
-        guard let request = tracker else { return }
-        try? sequence.perform([request], on: buffer)
-        guard let seen = request.results?.first as? VNDetectedObjectObservation, seen.confidence > 0.3 else {
+        guard tracker != nil || template != nil else { return }
+
+        // まずAppleの認識機能で追う
+        var box: CGRect?   // 左上原点
+        var label = ""
+        if let request = tracker {
+            var failure = ""
+            do { try sequence.perform([request], on: buffer) } catch { failure = error.localizedDescription }
+            let result = request.results?.first as? VNDetectedObjectObservation
+            if failure.isEmpty, let seen = result, seen.confidence > 0.3 {
+                request.inputObservation = seen
+                visionMisses = 0
+                let b = seen.boundingBox
+                box = CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height)
+                label = String(format: "追尾中 %.0f%%", seen.confidence * 100)
+            } else {
+                visionMisses += 1
+                if !failure.isEmpty || visionMisses > 10 {
+                    tracker = nil
+                    let reason = failure.isEmpty ? String(format: "確からしさ %.2f", result?.confidence ?? 0) : failure
+                    DispatchQueue.main.async { self.trackNote = "模様で追います（認識: \(reason)）" }
+                }
+            }
+        }
+
+        // 失敗したら、覚えた模様で追う
+        if let image = grayImage(buffer), template != nil {
+            if let box {
+                template?.move(toX: box.midX, y: box.midY, in: image)
+            } else if let score = template?.update(image), let t = template {
+                let w = Double(image.width), h = Double(image.height)
+                box = CGRect(x: Double(t.x - t.halfWidth) / w, y: Double(t.y - t.halfHeight) / h,
+                             width: Double(t.halfWidth * 2) / w, height: Double(t.halfHeight * 2) / h)
+                label = String(format: "追尾中（模様） %.0f%%", score * 100)
+            }
+        }
+
+        guard let found = box else {
             lost += 1
-            let gaveUp = lost > 45
-            if gaveUp { tracker = nil }
+            let gaveUp = lost > 60
+            if gaveUp { tracker = nil; template = nil }
             DispatchQueue.main.async {
                 self.onTrack?(nil, 1)
-                if gaveUp { self.trackBox = nil; self.message = "被写体を見失いました" }
+                self.trackNote = gaveUp ? "" : "見失い中"
+                if gaveUp { self.trackBox = nil; self.message = "被写体を見失いました。もう一度タップしてください" }
             }
             return
         }
         lost = 0
-        request.inputObservation = seen
-        let b = seen.boundingBox
-        let shown = CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height)
+        let text = label
         DispatchQueue.main.async {
-            self.trackBox = shown
-            self.onTrack?(CGPoint(x: b.midX - 0.5, y: b.midY - 0.5), self.readout.zoom)
+            self.trackBox = found
+            self.trackNote = text
+            self.onTrack?(CGPoint(x: found.midX - 0.5, y: 0.5 - found.midY), self.readout.zoom)
         }
+    }
+
+    /// 追尾用に、長辺320画素ほどの白黒画像へ縮める。
+    private func grayImage(_ buffer: CVPixelBuffer) -> GrayImage? {
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return nil }
+        let w = CVPixelBufferGetWidthOfPlane(buffer, 0), h = CVPixelBufferGetHeightOfPlane(buffer, 0)
+        let row = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+        let wide = !Self.eightBit.contains(CVPixelBufferGetPixelFormatType(buffer))
+        let step = max(1, max(w, h) / 320)
+        var image = GrayImage(width: w / step, height: h / step, pixels: [])
+        image.pixels.reserveCapacity(image.width * image.height)
+        for y in 0..<image.height {
+            for x in 0..<image.width {
+                let px = x * step
+                image.pixels.append(base.load(fromByteOffset: y * step * row + (wide ? px * 2 + 1 : px), as: UInt8.self))
+            }
+        }
+        return image
     }
 
     private func updateHistogram(_ buffer: CVPixelBuffer) {
