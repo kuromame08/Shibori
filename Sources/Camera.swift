@@ -248,6 +248,10 @@ final class Camera: NSObject, ObservableObject {
     private var anchor: (buffer: CVPixelBuffer, image: TrackImage, box: CGRect)?
     private var lastFocal = 0.0
     private var settleUntil: Date?
+    private var crop = 1.0                   // 中央を何倍に拡大して解析しているか
+    private var cropChanged = Date.distantPast
+    private var lastLens = 0.0
+    private lazy var cropContext = CIContext(options: [.workingColorSpace: NSNull(), .cacheIntermediates: false])
     private var zoomedAt = Date.distantPast
     private var chosenAt = Date.distantPast
     private static let smallest: CGFloat = 0.008   // 画面に対する面積
@@ -1250,31 +1254,68 @@ final class Camera: NSObject, ObservableObject {
         anchor = nil
         lostAt = nil
         settleUntil = nil
+        crop = 1
     }
 
     private func record(_ text: String) { DispatchQueue.main.async { self.onLog?(text) } }
 
     private static func center(_ r: CGRect) -> PersonPicker.Box { .init(x: r.midX, y: r.midY, width: r.width, height: r.height) }
 
+    /// 目印にならないほど小さい範囲を、同じ場所で広げる。
+    private func enlarged(_ b: CGRect) -> CGRect {
+        let area = max(b.width * b.height, 0.00001)
+        guard area < Self.smallest else { return b }
+        let k = (Self.smallest / area).squareRoot()
+        let w: CGFloat = b.width * k, h: CGFloat = b.height * k
+        return CGRect(x: b.midX - w / 2, y: b.midY - h / 2, width: w, height: h)
+    }
+
     /// レンズや倍率が変わったぶん、覚えている位置と大きさを合わせ直す。
-    private func rescale(_ m: Double, _ image: TrackImage) {
+    private func rescale(_ m: Double, _ image: TrackImage, sameLens: Bool) {
         let b = lastBox, k = CGFloat(m)
         let left: CGFloat = 0.5 + (b.minX - 0.5) * k, top: CGFloat = 0.5 + (b.minY - 0.5) * k
         lastBox = CGRect(x: left, y: top, width: b.width * k, height: b.height * k)
         template?.magnify(m, width: image.width, height: image.height)
         picker?.magnify(m)
         guard abs(log(m)) > 0.1 else { return }   // ゆっくりしたズームは追跡機能が自分で合わせる
-        record(String(format: "画角が%.2f倍に変化", m))
         anchor = nil
         tracker = nil
+        if sameLens {
+            // 解析の拡大率だけが変わった。映像は同じなので、そのまま続けられる。
+            let visible = lastBox.intersection(Self.unit)
+            if !visible.isNull, visible.width > 0.01, visible.height > 0.01 { seed(visible, image, newTemplate: false) }
+            return
+        }
+        record(String(format: "画角が%.2f倍に変化", m))
         confirmed = Date()
         if !person { settleUntil = Date().addingTimeInterval(0.5); return }
         let visible = lastBox.intersection(Self.unit)
         if !visible.isNull, visible.width > 0.02, visible.height > 0.02 { seed(visible, nil, newTemplate: false) }
     }
 
-    /// 追尾の計算を速くするため、長辺960画素の8bit映像に縮める。
-    private func shrink(_ buffer: CVPixelBuffer) -> CVPixelBuffer? {
+    /// 解析で拡大する倍率を決める。広角で相手が小さいときに、中央だけを細かく見る。
+    private func updateCrop(_ lens: Double, _ buffer: CVPixelBuffer) {
+        if pending != nil { crop = 1; return }
+        let ratio = lastLens > 0 ? lens / lastLens : 1, jumped = abs(log(ratio)) > 0.1
+        if settleUntil != nil, !jumped { return }
+        let limit = min(4, Double(max(CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer))) / 960)
+        var want = 1.0
+        if let since = lostAt, Date().timeIntervalSince(since) > 0.25 {
+            want = 1   // 見失ったら全体から探す
+        } else {
+            let k = ratio / crop
+            want = AnalysisZoom.choose(width: Double(lastBox.width) * k, height: Double(lastBox.height) * k,
+                                       dx: Double(lastBox.midX - 0.5) * k, dy: Double(lastBox.midY - 0.5) * k, limit: limit)
+        }
+        let grow = want > crop * 1.5 && lostAt == nil && Date().timeIntervalSince(cropChanged) > 1
+        guard jumped || want < crop * 0.7 || grow else { return }
+        if abs(want / crop - 1) > 0.05 { record(String(format: "解析の拡大 %.1f倍", want)) }
+        crop = want
+        cropChanged = Date()
+    }
+
+    /// 追尾の計算を速くするため、長辺960画素の8bit映像に縮める。zoom が1より大きければ中央だけを切り出す。
+    private func shrink(_ buffer: CVPixelBuffer, zoom: Double) -> CVPixelBuffer? {
         let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
         let ratio = min(1, 960 / Double(max(w, h)))
         let width = Int(Double(w) * ratio) / 2 * 2, height = Int(Double(h) * ratio) / 2 * 2
@@ -1290,8 +1331,18 @@ final class Camera: NSObject, ObservableObject {
             CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &pool)
         }
         var out: CVPixelBuffer?
-        guard let transfer, let pool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out) == kCVReturnSuccess, let out,
-              VTPixelTransferSessionTransferImage(transfer, from: buffer, to: out) == noErr else { return nil }
+        guard let transfer, let pool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out) == kCVReturnSuccess, let out else { return nil }
+        if zoom > 1.001 {
+            CVBufferPropagateAttachments(buffer, out)
+            let partWidth = CGFloat(w) / CGFloat(zoom), partHeight = CGFloat(h) / CGFloat(zoom)
+            let left = (CGFloat(w) - partWidth) / 2, bottom = (CGFloat(h) - partHeight) / 2
+            let part = CIImage(cvPixelBuffer: buffer).cropped(to: CGRect(x: left, y: bottom, width: partWidth, height: partHeight))
+            let moved = part.transformed(by: CGAffineTransform(translationX: -left, y: -bottom))
+            let fitted = moved.transformed(by: CGAffineTransform(scaleX: CGFloat(width) / partWidth, y: CGFloat(height) / partHeight))
+            cropContext.render(fitted, to: out, bounds: CGRect(x: 0, y: 0, width: width, height: height), colorSpace: nil)
+            return out
+        }
+        guard VTPixelTransferSessionTransferImage(transfer, from: buffer, to: out) == noErr else { return nil }
         return out
     }
 
@@ -1427,15 +1478,19 @@ final class Camera: NSObject, ObservableObject {
         }
     }
 
-    private func updateTracking(_ buffer: CVPixelBuffer, focal: Double, captured: Double) {
+    private func updateTracking(_ buffer: CVPixelBuffer, lens: Double, zoom: Double, captured: Double) {
+        // 中央を拡大して解析するのは、長いレンズで見ているのと同じ
+        let focal = lens * zoom
         if let start = pending {
             pending = nil
             beginTracking(start, buffer)
             lastFocal = focal
+            lastLens = lens
         }
         guard following, let image = grayImage(buffer) else { return }
-        if lastFocal > 0, abs(focal / lastFocal - 1) > 0.001 { zoomedAt = Date(); rescale(focal / lastFocal, image) }
+        if lastFocal > 0, abs(focal / lastFocal - 1) > 0.001 { zoomedAt = Date(); rescale(focal / lastFocal, image, sameLens: abs(log(lens / max(lastLens, 1))) < 0.1) }
         lastFocal = focal
+        lastLens = lens
         frameTurn += 1
         if let until = settleUntil {
             // レンズを替えた直後は明るさとピントが落ち着かないので、少し待ってから覚え直す
@@ -1445,19 +1500,23 @@ final class Camera: NSObject, ObservableObject {
                 return
             }
             settleUntil = nil
-            let visible = lastBox.intersection(Self.unit)
-            if lastBox.width * lastBox.height < Self.smallest, Self.unit.contains(CGPoint(x: lastBox.midX, y: lastBox.midY)) {
-                // 望遠から広角へ替えると範囲が点のように小さくなるので、同じ場所で選び直す
-                record("小さくなったので選び直し")
-                beginTracking(.point(CGPoint(x: lastBox.midX, y: lastBox.midY)), buffer)
-            } else if !visible.isNull, visible.width > 0.01, visible.height > 0.01 {
-                seed(visible, image, newTemplate: true)
+            // カメラどうしの位置の違いで相手がずれて映るので、覚えた見た目で位置を合わせる
+            if let hit = template?.locate(image) {
+                record(String(format: "切り替え後の位置合わせ %.2f,%.2f → %.2f,%.2f 似かた%.2f", lastBox.midX, lastBox.midY, hit.x, hit.y, hit.score))
+                lastBox = CGRect(x: CGFloat(hit.x) - lastBox.width / 2, y: CGFloat(hit.y) - lastBox.height / 2, width: lastBox.width, height: lastBox.height)
+            } else {
+                record("切り替え後に同じ見た目が見つからない")
             }
-        } else if !person, lastFocal > 0, Date().timeIntervalSince(zoomedAt) > 0.4, zoomedAt > chosenAt,
-                  lastBox.width * lastBox.height < Self.smallest * 0.6, Self.unit.contains(CGPoint(x: lastBox.midX, y: lastBox.midY)), lostAt == nil {
-            // ゆっくり広角へズームしたとき
-            record("小さくなったので選び直し")
-            beginTracking(.point(CGPoint(x: lastBox.midX, y: lastBox.midY)), buffer)
+            lastBox = enlarged(lastBox)
+            let visible = lastBox.intersection(Self.unit)
+            if !visible.isNull, visible.width > 0.01, visible.height > 0.01 { seed(visible, image, newTemplate: true) }
+        } else if !person, lostAt == nil, zoomedAt > chosenAt, Date().timeIntervalSince(zoomedAt) > 0.4,
+                  lastBox.width * lastBox.height < Self.smallest * 0.6 {
+            // ゆっくり広角へズームして小さくなったとき。同じ場所のまわりまで含めて覚え直す
+            chosenAt = Date()
+            lastBox = enlarged(lastBox)
+            let visible = lastBox.intersection(Self.unit)
+            if !visible.isNull, visible.width > 0.01, visible.height > 0.01 { seed(visible, image, newTemplate: true) }
         }
         reportCount += 1
         let clock = Date().timeIntervalSinceReferenceDate
@@ -1496,7 +1555,8 @@ final class Camera: NSObject, ObservableObject {
         }
 
         if Date().timeIntervalSince(lastReport) > 1 {
-            record(String(format: "解析 %@ 人%d 毎秒%d回 焦点%.0fmm 映像の遅れ%.2f秒", box == nil ? "なし" : source, crowd, reportCount, focal,
+            record(String(format: "解析 %@ 人%d 毎秒%d回 焦点%.0fmm 拡大%.1f 範囲%.2fx%.2f 映像の遅れ%.2f秒", box == nil ? "なし" : source, crowd, reportCount, lens, zoom,
+                          lastBox.width, lastBox.height,
                           Date().timeIntervalSinceReferenceDate - captured))
             lastReport = Date()
             reportCount = 0
@@ -1515,13 +1575,18 @@ final class Camera: NSObject, ObservableObject {
         if let since = lostAt { record(String(format: "再発見 %.1f秒後 %@", Date().timeIntervalSince(since), source)); lostAt = nil }
         lastBox = found
         lastSeen = Date()
-        focusFollow(found)
+        // 画面全体での位置に直す
+        let z = CGFloat(zoom)
+        let shownX: CGFloat = 0.5 + (found.minX - 0.5) / z
+        let shownY: CGFloat = 0.5 + (found.minY - 0.5) / z
+        let shown = CGRect(x: shownX, y: shownY, width: found.width / z, height: found.height / z)
+        focusFollow(shown)
         let front = isFront
         let angles = FieldOfView.degrees(millimeters: focal)
         let fov = image.width > image.height ? CGSize(width: angles.long, height: angles.short) : CGSize(width: angles.short, height: angles.long)
         let text = person ? "追尾中（人）" : "追尾中"
         DispatchQueue.main.async {
-            self.trackBox = front ? CGRect(x: 1 - found.maxX, y: found.minY, width: found.width, height: found.height) : found
+            self.trackBox = front ? CGRect(x: 1 - shown.maxX, y: shown.minY, width: shown.width, height: shown.height) : shown
             self.trackNote = text
             // フロントは、上へ傾けると映る範囲が下がる
             self.onTrack?(CGPoint(x: found.midX - 0.5, y: (0.5 - found.midY) * (front ? -1 : 1)), fov, captured)
@@ -1638,7 +1703,11 @@ extension Camera: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDa
         if histogramTurn { lastHistogram = frameCount }
         let focal = liveMillimeters * Double(liveDevice?.videoZoomFactor ?? 1)
         trackQueue.async {
-            if self.pending != nil || self.following, let small = self.shrink(buffer) { self.updateTracking(small, focal: focal, captured: captured) }
+            if self.pending != nil || self.following {
+                self.updateCrop(focal, buffer)
+                let zoom = self.crop
+                if let small = self.shrink(buffer, zoom: zoom) { self.updateTracking(small, lens: focal, zoom: zoom, captured: captured) }
+            }
             if histogramTurn { self.updateHistogram(buffer) }
             self.frameQueue.async { self.analyzing = false }
         }

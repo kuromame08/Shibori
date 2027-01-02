@@ -765,6 +765,28 @@ struct TemplateTracker {
         vy *= m
     }
 
+    /// レンズを替えた直後に、覚えた見た目と一番近い場所（0...1）を見込みの位置のまわりから探す。
+    /// カメラどうしの位置や明るさの違いがあるので、甘めに判定する。
+    func locate(_ image: TrackImage) -> (x: Double, y: Double, score: Float)? {
+        let small = min(halfWidth, halfHeight) * scale, reach = max(halfWidth, halfHeight) * scale * 2 + 8
+        var best: (score: Float, x: Double, y: Double) = (-1, x, y)
+        func search(_ cx: Double, _ cy: Double, _ r: Double, _ step: Double) {
+            for s in [scale * 0.85, scale, scale * 1.18] {
+                for ny in stride(from: cy - r, through: cy + r, by: step) where ny >= 0 && ny < Double(image.height) {
+                    for nx in stride(from: cx - r, through: cx + r, by: step) where nx >= 0 && nx < Double(image.width) {
+                        let v = max(score(recent, image, nx, ny, s), score(original, image, nx, ny, s))
+                        if v > best.score { best = (v, nx, ny) }
+                    }
+                }
+            }
+        }
+        let step = max(2, small / 4)
+        search(x, y, reach, step)
+        search(best.x, best.y, step, 1)
+        guard best.score > 0.45 else { return nil }
+        return (best.x / Double(image.width), best.y / Double(image.height), best.score)
+    }
+
     /// 別の方法で見つかった位置に合わせ直す（0...1）
     mutating func move(toX nx: Double, y ny: Double, in image: TrackImage) {
         x = nx * Double(image.width)
@@ -947,5 +969,18 @@ struct StallGuard {
         guard blocked != 0 else { return false }
         if speed * blocked < 0 || time - since > 4 { blocked = 0; return false }
         return true
+    }
+}
+
+// MARK: - 解析の拡大
+
+/// 広角で相手が小さいとき、画面の中央を何倍に拡大して解析するか。
+enum AnalysisZoom {
+    /// width などは画面全体に対する割合。dx, dy は中央からのずれ。
+    static func choose(width: Double, height: Double, dx: Double, dy: Double, limit: Double) -> Double {
+        let fit = 0.16 / max(min(width, height), 0.001)
+        // 相手が拡大した範囲の外へ出ないようにする
+        let inside = 0.3 / max(abs(dx), abs(dy), 0.001)
+        return min(max(min(fit, inside), 1), max(limit, 1))
     }
 }
