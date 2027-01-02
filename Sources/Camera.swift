@@ -179,6 +179,8 @@ final class Camera: NSObject, ObservableObject {
     /// すぐに切り替えられるレンズの説明
     @Published private(set) var warmNote = ""
     @Published private(set) var trackBox: CGRect?   // 左上原点、0...1
+    /// 引き金を引いたら追う相手の範囲
+    @Published private(set) var candidateBox: CGRect?
     @Published var message: String?
 
     let renderer: PreviewRenderer
@@ -248,6 +250,9 @@ final class Camera: NSObject, ObservableObject {
     private var anchor: (buffer: CVPixelBuffer, image: TrackImage, box: CGRect)?
     private var lastFocal = 0.0
     private var settleUntil: Date?
+    private var candidate: Choice?           // 引き金を引いたら追う相手
+    private var wantsCandidate = false
+    private var candidateTried = Date.distantPast
     private var crop = 1.0                   // 中央を何倍に拡大して解析しているか
     private var cropChanged = Date.distantPast
     private var lastLens = 0.0
@@ -1419,33 +1424,85 @@ final class Camera: NSObject, ObservableObject {
 
     private func distance(_ r: CGRect, _ p: CGPoint) -> CGFloat { hypot(r.midX - p.x, r.midY - p.y) }
 
-    private func beginTracking(_ start: TrackStart, _ buffer: CVPixelBuffer) {
+    private struct Choice {
+        var box: CGRect
+        var person: Bool
+        var label: String
+        var crowd: Int
+        var time = Date()
+    }
+
+    /// 誰を、または何を追うかを決める。引き金を引く前の予告と、引いたときの両方で使う。
+    private func choose(_ start: TrackStart, _ buffer: CVPixelBuffer) -> Choice? {
         let middle = CGPoint(x: 0.5, y: 0.5)
         let humans = people(in: buffer, thorough: true)
         var hit: CGRect?
         var target = middle
-        var label = ""
-        person = false
+        var isPerson = false
         switch start {
         case .point(let p):
             target = p
             hit = humans.filter { $0.contains(p) }.max { $0.width * $0.height < $1.width * $1.height }
-            person = hit != nil
+            isPerson = hit != nil
             if hit == nil { hit = objects(in: buffer).filter { $0.contains(p) }.min { distance($0, p) < distance($1, p) } }
         case .automatic:
+            // 予告した相手がいれば、それを優先する。枠がちらつかず、見えているとおりに追い始められる。
+            let shown = candidate.flatMap { Date().timeIntervalSince($0.time) < 0.6 ? $0 : nil }
+            func close(_ r: CGRect) -> Bool {
+                guard let shown else { return false }
+                return distance(r, CGPoint(x: shown.box.midX, y: shown.box.midY)) < 0.12
+            }
             // 大きく、中央に近い人を選ぶ
-            hit = humans.max { $0.width * $0.height * (1.2 - distance($0, middle)) < $1.width * $1.height * (1.2 - distance($1, middle)) }
-            person = hit != nil
-            if hit == nil { hit = objects(in: buffer).filter { distance($0, middle) < 0.4 }.min { distance($0, middle) < distance($1, middle) } }
+            func weight(_ r: CGRect) -> CGFloat {
+                let size: CGFloat = r.width * r.height
+                let place: CGFloat = 1.2 - distance(r, middle)
+                return size * place * (close(r) ? 1.5 : 1)
+            }
+            hit = humans.max { weight($0) < weight($1) }
+            isPerson = hit != nil
+            if hit == nil {
+                func gap(_ r: CGRect) -> CGFloat { distance(r, middle) - (close(r) ? 0.1 : 0) }
+                hit = objects(in: buffer).filter { distance($0, middle) < 0.4 }.min { gap($0) < gap($1) }
+            }
         }
         let wide = CGFloat(CVPixelBufferGetWidth(buffer)) / CGFloat(CVPixelBufferGetHeight(buffer))
         let w: CGFloat = wide > 1 ? 0.10 : 0.17, h = w * wide * 1.3
         // 小さすぎる範囲は目印にならないので、まわりも含めて覚える
-        if let h = hit, !person, h.width * h.height < Self.smallest { hit = nil; target = CGPoint(x: h.midX, y: h.midY) }
+        if let r = hit, !isPerson, r.width * r.height < Self.smallest { hit = nil; target = CGPoint(x: r.midX, y: r.midY) }
         let around = CGRect(x: target.x - w / 2, y: target.y - h / 2, width: w, height: h)
         let box = (hit ?? around).intersection(Self.unit)
-        guard !box.isNull, box.width > 0.01, box.height > 0.01 else { return }
-        label = person ? "人を追います" : hit != nil ? "物を追います" : "この範囲を追います"
+        guard !box.isNull, box.width > 0.01, box.height > 0.01 else { return nil }
+        return Choice(box: box, person: isPerson, label: isPerson ? "人を追います" : hit != nil ? "物を追います" : "この範囲を追います", crowd: humans.count)
+    }
+
+    /// 引き金を引いたら追う相手を、引く前から枠で示す。
+    func previewCandidate(_ on: Bool) {
+        trackQueue.async {
+            self.wantsCandidate = on
+            if !on { self.hideCandidate() }
+        }
+    }
+
+    private func hideCandidate() {
+        candidate = nil
+        DispatchQueue.main.async { if self.candidateBox != nil { self.candidateBox = nil } }
+    }
+
+    private func updateCandidate(_ buffer: CVPixelBuffer) {
+        guard wantsCandidate, Date().timeIntervalSince(candidateTried) > 0.2 else { return }
+        candidateTried = Date()
+        guard let small = shrink(buffer, zoom: 1), let found = choose(.automatic, small) else { hideCandidate(); return }
+        candidate = found
+        let b = found.box
+        let box = isFront ? CGRect(x: 1 - b.maxX, y: b.minY, width: b.width, height: b.height) : b
+        DispatchQueue.main.async { self.candidateBox = box }
+    }
+
+    private func beginTracking(_ start: TrackStart, _ buffer: CVPixelBuffer) {
+        guard let choice = choose(start, buffer) else { return }
+        hideCandidate()
+        person = choice.person
+        let box = choice.box, label = choice.label
         lastBox = box
         lastSeen = Date()
         frameTurn = 0
@@ -1460,7 +1517,7 @@ final class Camera: NSObject, ObservableObject {
             let b = Self.center(box)
             picker = PersonPicker(b, look: PersonPicker.look(image, b), time: Date().timeIntervalSinceReferenceDate)
         } else { picker = nil }
-        record("追い始め \(label) 人\(humans.count)")
+        record("追い始め \(label) 人\(choice.crowd)")
         DispatchQueue.main.async { self.trackNote = label }
     }
 
@@ -1707,6 +1764,8 @@ extension Camera: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDa
                 self.updateCrop(focal, buffer)
                 let zoom = self.crop
                 if let small = self.shrink(buffer, zoom: zoom) { self.updateTracking(small, lens: focal, zoom: zoom, captured: captured) }
+            } else {
+                self.updateCandidate(buffer)
             }
             if histogramTurn { self.updateHistogram(buffer) }
             self.frameQueue.async { self.analyzing = false }

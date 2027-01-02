@@ -11,6 +11,7 @@ struct SettingsView: View {
     @State private var importing = false
     @AppStorage("warmLenses") private var warmLenses = true
     @AppStorage("fastPreview") private var fastPreview = true
+    @AppStorage("showCandidate") private var showCandidate = true
     @AppStorage("lensCycle") private var lensCycle = CameraScreen.defaultCycle
     @State private var lutName: String?
     @State private var lutError: String?
@@ -127,6 +128,7 @@ struct SettingsView: View {
                 Button("首振りテスト（1秒だけ右へ）") { gimbal.nudge() }.disabled(!gimbal.canSend)
                 Button("首振りテスト（1秒だけ上へ）") { gimbal.nudge(up: true) }.disabled(!gimbal.canSend)
                 Toggle("被写体を追尾", isOn: $gimbal.trackingEnabled).disabled(!gimbal.canSend)
+                Toggle("引き金を引く前に、追う相手を枠で示す", isOn: $showCandidate)
                 Toggle("左右を反転", isOn: $gimbal.invertYaw)
                 Toggle("上下を反転", isOn: $gimbal.invertPitch)
             }

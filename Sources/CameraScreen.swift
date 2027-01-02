@@ -26,6 +26,7 @@ struct CameraScreen: View {
     @State private var focusMark: CGPoint?
     @State private var speedInAngle = true
     @AppStorage("lensCycle") private var lensCycle = CameraScreen.defaultCycle
+    @AppStorage("showCandidate") private var showCandidate = true
     @State private var cycleTarget: String?
     @State private var flash = false
     @State private var cycleShown: Date?
@@ -77,6 +78,7 @@ struct CameraScreen: View {
             }
         }
         .onChange(of: assist) { _, v in camera.renderer.assist = v }
+        .onChange(of: showsCandidate, initial: true) { _, on in camera.previewCandidate(on) }
         .onChange(of: gimbal.measuring) { _, on in if !on { camera.stopTracking() } }
         .onChange(of: gimbal.trackingEnabled) { _, on in if !on { camera.stopTracking() } }
         .onChange(of: camera.warmNote) { _, text in gimbal.note(text.replacingOccurrences(of: "\n", with: " / ")) }
@@ -168,12 +170,21 @@ struct CameraScreen: View {
                     .frame(width: b.width * v.width, height: b.height * v.height)
                     .position(x: v.minX + b.midX * v.width, y: v.minY + b.midY * v.height)
             }
+            if let b = camera.candidateBox, camera.trackBox == nil, showsCandidate {
+                RoundedRectangle(cornerRadius: 6).stroke(Color(white: 0.8).opacity(0.55), lineWidth: 1.5)
+                    .frame(width: b.width * v.width, height: b.height * v.height)
+                    .position(x: v.minX + b.midX * v.width, y: v.minY + b.midY * v.height)
+                    .animation(.linear(duration: 0.2), value: b)
+            }
             if let focusMark, camera.trackBox == nil {
                 RoundedRectangle(cornerRadius: 4).stroke(Color.amber, lineWidth: 1.5)
                     .frame(width: 70, height: 70).position(focusMark)
             }
         }
     }
+
+    /// 引き金を引ける状態で、まだ追っていないときだけ予告を出す
+    private var showsCandidate: Bool { showCandidate && gimbal.canSend && !gimbal.trackingEnabled && !gimbal.measuring }
 
     // MARK: 配置
 
