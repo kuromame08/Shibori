@@ -122,7 +122,7 @@ struct SettingsView: View {
                     camera.track(at: CGPoint(x: 0.5, y: 0.5))
                     gimbal.measure()
                 }.disabled(!gimbal.canSend || gimbal.measuring || gimbal.trackingEnabled)
-                Text(gimbal.measureResult ?? "動かない物を画面の中央に映し、7Pを机などに固定して押してください。首が左右に少し動きます。追尾の揺れを防ぐために使います。")
+                Text(gimbal.measureResult ?? "動かない物を画面の中央に映し、7Pを机などに固定して押してください。首が左右に少し動きます。測らなくても追尾できます。揺れが気になるときに使ってください。")
                     .font(.footnote).foregroundStyle(.secondary)
                 Button("首振りテスト（1秒だけ右へ）") { gimbal.nudge() }.disabled(!gimbal.canSend)
                 Button("首振りテスト（1秒だけ上へ）") { gimbal.nudge(up: true) }.disabled(!gimbal.canSend)

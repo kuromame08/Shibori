@@ -136,6 +136,9 @@ private final class Feed {
     let device: AVCaptureDevice
     let input: AVCaptureDeviceInput
     let output = AVCaptureVideoDataOutput()
+    /// 追尾とモニター用の、手ブレ補正を掛けない映像。補正した映像は1秒ほど遅れて届く。
+    let monitor = AVCaptureVideoDataOutput()
+    var hasMonitor = false
     /// 遅れの少ない標準プレビュー
     let preview = AVCaptureVideoPreviewLayer()
     /// 収録の2倍の速さで撮って、表示の遅れを減らしている
@@ -149,6 +152,7 @@ private final class Feed {
         self.input = input
         coordinator = device.position == .front ? AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil) : nil
         output.alwaysDiscardsLateVideoFrames = true
+        monitor.alwaysDiscardsLateVideoFrames = true
     }
 
     func serves(_ lens: Lens) -> Bool { device.deviceType == lens.type && device.position == lens.position }
@@ -179,7 +183,8 @@ final class Camera: NSObject, ObservableObject {
 
     let renderer: PreviewRenderer
     /// 追尾中のずれ（右・上が正）。nilなら見失いか停止。
-    var onTrack: ((CGPoint?, CGSize) -> Void)?
+    /// 最後の値は、その映像が撮られた時刻。
+    var onTrack: ((CGPoint?, CGSize, Double) -> Void)?
     /// 受信ログに残す追尾の記録
     var onLog: ((String) -> Void)?
 
@@ -196,6 +201,7 @@ final class Camera: NSObject, ObservableObject {
     private var hasMic = false
     private var wantsRunning = false
     private var warmBlocked = false
+    private var monitorBlocked = false
     private var fastBlocked = false
     private var buildIssue = ""              // 同時起動できなかった理由
     private var coolUntil = Date.distantPast
@@ -205,6 +211,8 @@ final class Camera: NSObject, ObservableObject {
     private var angle: Double?
     private var configured = false
     private var recording = false
+    private var stopping = false
+    private var stopCount = 0
     private var previewAngle: CGFloat = 0
 
     // 以下は frameQueue だけで使う
@@ -213,11 +221,15 @@ final class Camera: NSObject, ObservableObject {
     private var analyzing = false
     private var recorder: Recorder?
     private weak var liveOutput: AVCaptureOutput?
+    private weak var liveMonitor: AVCaptureOutput?   // 追尾と表示に使う
+    private var liveClock: CMClock?
+    private var recordFrom = 0.0             // この時刻より後に撮られたコマから残す
+    private var recordUntil: Double?
     private var liveDevice: AVCaptureDevice?
     private var liveMillimeters = 24.0
     private var frameGap = 0.0               // 録画に残すコマの最小間隔（秒）
     private var lastKept = CMTime.invalid
-    private var photoWanted = false
+    private var photoTimes: [Double] = []    // ボタンを押した時刻
     private let photoQueue = DispatchQueue(label: "camera.photo", qos: .utility)
     private lazy var photoContext = CIContext()   // photoQueue だけで使う
 
@@ -235,6 +247,7 @@ final class Camera: NSObject, ObservableObject {
     private var confirmed = Date.distantPast         // 最後に人として検出できた時刻
     private var anchor: (buffer: CVPixelBuffer, image: TrackImage, box: CGRect)?
     private var lastFocal = 0.0
+    private var settleUntil: Date?
     private var lostAt: Date?
     private var lastReport = Date.distantPast
     private var reportCount = 0
@@ -307,6 +320,7 @@ final class Camera: NSObject, ObservableObject {
                 if self.recording { self.endRecording() }
                 // 複数カメラの同時起動が原因のことがあるので、1台で立て直す
                 self.warmBlocked = self.warmBlocked || self.feeds.count > 1
+                self.monitorBlocked = self.monitorBlocked || self.feeds.contains { $0.hasMonitor }
                 _ = self.open(self.lensNow, self.active)
             }
         }
@@ -397,7 +411,7 @@ final class Camera: NSObject, ObservableObject {
         }
         var list: [Feed] = []
         for device in devices {
-            guard let f = Feed(device), tune(device, s, multi: multi, fast: fast), attach(f, to: next) else { break }
+            guard let f = Feed(device), tune(device, s, multi: multi, fast: fast), attach(f, to: next, s) else { break }
             // 接続で形式が変わることがあるので、もう一度合わせる
             guard tune(device, s, multi: multi, fast: fast) else { break }
             f.doubled = fast
@@ -425,7 +439,7 @@ final class Camera: NSObject, ObservableObject {
         return (next, list, sound)
     }
 
-    private func attach(_ f: Feed, to session: AVCaptureSession) -> Bool {
+    private func attach(_ f: Feed, to session: AVCaptureSession, _ s: RecordSettings) -> Bool {
         guard session.canAddInput(f.input) else { return false }
         session.addInputWithNoConnections(f.input)
         guard session.canAddOutput(f.output) else { return false }
@@ -439,12 +453,24 @@ final class Camera: NSObject, ObservableObject {
         let display = AVCaptureConnection(inputPort: port, videoPreviewLayer: f.preview)
         guard session.canAddConnection(display) else { return false }
         session.addConnection(display)
+        if s.stabilization != .off, !monitorBlocked, session.canAddOutput(f.monitor) {
+            session.addOutputWithNoConnections(f.monitor)
+            let second = AVCaptureConnection(inputPorts: [port], output: f.monitor)
+            if session.canAddConnection(second) {
+                session.addConnection(second)
+                f.monitor.setSampleBufferDelegate(self, queue: frameQueue)
+                f.hasMonitor = true
+            } else {
+                session.removeOutput(f.monitor)
+            }
+        }
         return true
     }
 
     private func detach(_ f: Feed) {
         if let display = f.preview.connection { session.removeConnection(display) }
         session.removeOutput(f.output)
+        if f.hasMonitor { session.removeOutput(f.monitor); f.hasMonitor = false }
         session.removeInput(f.input)
     }
 
@@ -478,6 +504,16 @@ final class Camera: NSObject, ObservableObject {
                 connection.preferredVideoStabilizationMode =
                     f.device.activeFormat.isVideoStabilizationModeSupported(s.stabilization.mode) ? s.stabilization.mode : .off
             }
+            if f.hasMonitor {
+                let usual = f.monitor.availableVideoPixelFormatTypes
+                let choice = (s.color.needs10bit ? Self.tenBit420 : Array(Self.eightBit.reversed())) + [pixel]
+                if let p = choice.first(where: { usual.contains($0) }) {
+                    f.monitor.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: p]
+                }
+                if let connection = f.monitor.connection(with: .video), connection.isVideoStabilizationSupported {
+                    connection.preferredVideoStabilizationMode = .off
+                }
+            }
         }
         return true
     }
@@ -488,9 +524,13 @@ final class Camera: NSObject, ObservableObject {
         lensNow = lens
         let output = f.output
         let front = lens.isFront
+        let quick: AVCaptureOutput = f.hasMonitor ? f.monitor : f.output
+        let clock = session.synchronizationClock
         let camera = f.device, millimeters = lens.millimeters, gap = f.doubled ? s.rate.duration.seconds * 0.75 : 0
         frameQueue.async {
             self.liveOutput = output
+            self.liveMonitor = quick
+            self.liveClock = clock
             self.liveDevice = camera
             self.liveMillimeters = millimeters
             self.frameGap = gap
@@ -546,6 +586,7 @@ final class Camera: NSObject, ObservableObject {
         let speed = feed.map { f in String(format: "カメラは毎秒%.0fコマで動作中", active.rate.fps * (f.doubled ? 2 : 1)) } ?? ""
         let form = "\(active.resolution.rawValue) \(active.rate.label)fps \(active.codec.short) \(active.color.rawValue)"
         let detail = form + " カメラ\(feeds.count)台" + buildIssue
+            + " 手ブレ補正\(active.stabilization.rawValue)" + (feed?.hasMonitor == true ? " 追尾用の映像あり" : "")
         DispatchQueue.main.async { self.onLog?("カメラ構成 " + detail) }
         let note = [text, speed].filter { !$0.isEmpty }.joined(separator: "\n")
         DispatchQueue.main.async { self.warmNote = note }
@@ -718,14 +759,14 @@ final class Camera: NSObject, ObservableObject {
 
         session.beginConfiguration()
         detach(old)
-        var ok = tune(device, active, multi: multi, fast: fast) && attach(added, to: session) && tune(device, active, multi: multi, fast: fast)
+        var ok = tune(device, active, multi: multi, fast: fast) && attach(added, to: session, active) && tune(device, active, multi: multi, fast: fast)
         session.commitConfiguration()
         ok = ok && settle([added], active, pixel: pixel)
         if let m = session as? AVCaptureMultiCamSession, m.hardwareCost > 1 { ok = false }
         if !ok {
             session.beginConfiguration()
             detach(added)
-            _ = attach(old, to: session)
+            _ = attach(old, to: session, active)
             session.commitConfiguration()
             _ = settle([old], active, pixel: pixel)
             rotateConnections()
@@ -997,6 +1038,13 @@ final class Camera: NSObject, ObservableObject {
             let rotation = f.coordinator?.videoRotationAngleForHorizonLevelCapture ?? previewAngle
             if let display = f.preview.connection, display.isVideoRotationAngleSupported(rotation) { display.videoRotationAngle = rotation }
             if connection.isVideoRotationAngleSupported(rotation), connection.videoRotationAngle != rotation { connection.videoRotationAngle = rotation }
+            if f.hasMonitor, let second = f.monitor.connection(with: .video) {
+                if second.isVideoRotationAngleSupported(rotation), second.videoRotationAngle != rotation { second.videoRotationAngle = rotation }
+                if second.isVideoMirroringSupported {
+                    second.automaticallyAdjustsVideoMirroring = false
+                    second.isVideoMirrored = false
+                }
+            }
             // フロントは画面だけ鏡写しにし（描画側で行う）、録画はそのままの向きで残す
             if connection.isVideoMirroringSupported {
                 connection.automaticallyAdjustsVideoMirroring = false
@@ -1013,7 +1061,7 @@ final class Camera: NSObject, ObservableObject {
         lastToggle = Date()
         queue.async {
             guard self.configured else { return }
-            if self.recording { self.endRecording() } else { self.beginRecording() }
+            if self.recording { self.finishSoon() } else { self.beginRecording() }
         }
     }
 
@@ -1033,7 +1081,10 @@ final class Camera: NSObject, ObservableObject {
     }
 
     /// 今映っているコマを写真として保存する。録画中でも録画は続く。
-    func takePhoto() { frameQueue.async { self.photoWanted = true } }
+    func takePhoto() {
+        let now = Date().timeIntervalSinceReferenceDate
+        frameQueue.async { self.photoTimes.append(now) }
+    }
 
     private func savePhoto(_ buffer: CVPixelBuffer) {
         photoQueue.async {
@@ -1075,15 +1126,31 @@ final class Camera: NSObject, ObservableObject {
         do {
             let next = try Recorder(url: url, videoSettings: video, audioSettings: sound)
             recording = true
-            frameQueue.async { self.recorder = next }
-            DispatchQueue.main.async { self.isRecording = true }
+            let now = Date()
+            frameQueue.async {
+                self.recordFrom = now.timeIntervalSinceReferenceDate
+                self.recordUntil = nil
+                self.recorder = next
+            }
+            DispatchQueue.main.async { self.isRecording = true; self.recordStart = now }
         } catch {
             report("録画を始められませんでした: \(error.localizedDescription)")
         }
     }
 
+    /// 止めた瞬間までの映像が届くのを待ってから、ファイルを閉じる。
+    private func finishSoon() {
+        guard !stopping else { return }
+        stopping = true
+        stopCount += 1
+        let now = Date().timeIntervalSinceReferenceDate, turn = stopCount
+        frameQueue.async { self.recordUntil = now }
+        queue.asyncAfter(deadline: .now() + 2.5) { if self.stopping, self.stopCount == turn { self.endRecording() } }
+    }
+
     private func endRecording() {
         recording = false
+        stopping = false
         frameQueue.async {
             guard let done = self.recorder else { return }
             self.recorder = nil
@@ -1165,7 +1232,7 @@ final class Camera: NSObject, ObservableObject {
     func stopTracking() {
         trackQueue.async {
             self.clearTracking()
-            DispatchQueue.main.async { self.trackBox = nil; self.trackNote = ""; self.onTrack?(nil, .zero) }
+            DispatchQueue.main.async { self.trackBox = nil; self.trackNote = ""; self.onTrack?(nil, .zero, 0) }
         }
     }
 
@@ -1178,6 +1245,7 @@ final class Camera: NSObject, ObservableObject {
         picker = nil
         anchor = nil
         lostAt = nil
+        settleUntil = nil
     }
 
     private func record(_ text: String) { DispatchQueue.main.async { self.onLog?(text) } }
@@ -1196,6 +1264,7 @@ final class Camera: NSObject, ObservableObject {
         anchor = nil
         tracker = nil
         confirmed = Date()
+        if !person { settleUntil = Date().addingTimeInterval(0.5); return }
         let visible = lastBox.intersection(Self.unit)
         if !visible.isNull, visible.width > 0.02, visible.height > 0.02 { seed(visible, nil, newTemplate: false) }
     }
@@ -1351,7 +1420,7 @@ final class Camera: NSObject, ObservableObject {
         }
     }
 
-    private func updateTracking(_ buffer: CVPixelBuffer, focal: Double) {
+    private func updateTracking(_ buffer: CVPixelBuffer, focal: Double, captured: Double) {
         if let start = pending {
             pending = nil
             beginTracking(start, buffer)
@@ -1361,6 +1430,17 @@ final class Camera: NSObject, ObservableObject {
         if lastFocal > 0, abs(focal / lastFocal - 1) > 0.001 { rescale(focal / lastFocal, image) }
         lastFocal = focal
         frameTurn += 1
+        if let until = settleUntil {
+            // レンズを替えた直後は明るさとピントが落ち着かないので、少し待ってから覚え直す
+            guard Date() >= until else {
+                lastSeen = Date()
+                DispatchQueue.main.async { self.onTrack?(nil, .zero, 0) }
+                return
+            }
+            settleUntil = nil
+            let visible = lastBox.intersection(Self.unit)
+            if !visible.isNull, visible.width > 0.01, visible.height > 0.01 { seed(visible, image, newTemplate: true) }
+        }
         reportCount += 1
         let clock = Date().timeIntervalSinceReferenceDate
         let missing = Date().timeIntervalSince(lastSeen)
@@ -1398,7 +1478,8 @@ final class Camera: NSObject, ObservableObject {
         }
 
         if Date().timeIntervalSince(lastReport) > 1 {
-            record(String(format: "解析 %@ 人%d 毎秒%d回 焦点%.0fmm", box == nil ? "なし" : source, crowd, reportCount, focal))
+            record(String(format: "解析 %@ 人%d 毎秒%d回 焦点%.0fmm 映像の遅れ%.2f秒", box == nil ? "なし" : source, crowd, reportCount, focal,
+                          Date().timeIntervalSinceReferenceDate - captured))
             lastReport = Date()
             reportCount = 0
         }
@@ -1407,7 +1488,7 @@ final class Camera: NSObject, ObservableObject {
             let gaveUp = missing > 30
             if gaveUp { clearTracking() }
             DispatchQueue.main.async {
-                self.onTrack?(nil, .zero)
+                self.onTrack?(nil, .zero, 0)
                 self.trackNote = gaveUp ? "" : "探しています"
                 if gaveUp { self.trackBox = nil; self.message = "被写体を見失いました。もう一度選んでください" }
             }
@@ -1425,7 +1506,7 @@ final class Camera: NSObject, ObservableObject {
             self.trackBox = front ? CGRect(x: 1 - found.maxX, y: found.minY, width: found.width, height: found.height) : found
             self.trackNote = text
             // フロントは、上へ傾けると映る範囲が下がる
-            self.onTrack?(CGPoint(x: found.midX - 0.5, y: (0.5 - found.midY) * (front ? -1 : 1)), fov)
+            self.onTrack?(CGPoint(x: found.midX - 0.5, y: (0.5 - found.midY) * (front ? -1 : 1)), fov, captured)
         }
     }
 
@@ -1471,7 +1552,7 @@ final class Camera: NSObject, ObservableObject {
         // 10bitは上位バイトだけを使う
         let size = Self.eightBit.contains(CVPixelBufferGetPixelFormatType(buffer)) ? 1 : 2
         let top = size - 1
-        let step = max(1, max(w, h) / 320)
+        let step = max(1, max(w, h) / 480)
         var image = TrackImage(width: w / step, height: h / step)
         let count = image.width * image.height
         image.luma.reserveCapacity(count)
@@ -1518,21 +1599,13 @@ extension Camera: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDa
             return
         }
         // 待機中のカメラの映像は使わない
-        guard output === liveOutput else { return }
-        if let recorder {
-            // 2倍の速さで撮っているときは、1コマおきに残す
-            let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            if frameGap == 0 || !lastKept.isValid || abs((time - lastKept).seconds) > frameGap {
-                lastKept = time
-                if recorder.appendVideo(sampleBuffer) { DispatchQueue.main.async { self.recordStart = Date() } }
-            }
-            if recorder.error != nil { queue.async { if self.recording { self.endRecording() } } }
-        }
-        guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        if photoWanted, recorder?.paused != true {
-            photoWanted = false
-            savePhoto(buffer)
-        }
+        guard output === liveOutput || output === liveMonitor else { return }
+        // そのコマが撮られた時刻
+        let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let age = liveClock.map { (CMClockGetTime($0) - time).seconds } ?? 0
+        let captured = Date().timeIntervalSinceReferenceDate - (age.isFinite ? min(max(age, 0), 3) : 0)
+        if output === liveOutput { keep(sampleBuffer, time, captured) }
+        guard output === liveMonitor, let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         renderer.show(buffer)
         frameCount += 1
         // 追尾の計算が録画を待たせないよう、別のキューで1コマずつ行う
@@ -1542,9 +1615,29 @@ extension Camera: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDa
         if histogramTurn { lastHistogram = frameCount }
         let focal = liveMillimeters * Double(liveDevice?.videoZoomFactor ?? 1)
         trackQueue.async {
-            if self.pending != nil || self.following, let small = self.shrink(buffer) { self.updateTracking(small, focal: focal) }
+            if self.pending != nil || self.following, let small = self.shrink(buffer) { self.updateTracking(small, focal: focal, captured: captured) }
             if histogramTurn { self.updateHistogram(buffer) }
             self.frameQueue.async { self.analyzing = false }
+        }
+    }
+
+    /// 録画と写真に残す。手ブレ補正を使うと、ここに届くのは1秒ほど前に撮られたコマになる。
+    private func keep(_ sample: CMSampleBuffer, _ time: CMTime, _ captured: Double) {
+        if let recorder, captured >= recordFrom {
+            if let until = recordUntil, captured >= until {
+                recordUntil = nil
+                queue.async { if self.stopping { self.endRecording() } }
+            }
+            // 2倍の速さで撮っているときは、1コマおきに残す
+            if frameGap == 0 || !lastKept.isValid || abs((time - lastKept).seconds) > frameGap {
+                lastKept = time
+                _ = recorder.appendVideo(sample)
+            }
+            if recorder.error != nil { queue.async { if self.recording { self.endRecording() } } }
+        }
+        if let wanted = photoTimes.first, captured >= wanted, recorder?.paused != true, let buffer = CMSampleBufferGetImageBuffer(sample) {
+            photoTimes.removeFirst()
+            savePhoto(buffer)
         }
     }
 

@@ -11,6 +11,8 @@ final class Recorder {
     private var width = 0
     private var height = 0
     private var lastTime = CMTime.invalid
+    /// 手ブレ補正を使うと映像は音より遅れて届く。音は同じ時刻の映像が届くまで待たせる。
+    private var waitingAudio: [CMSampleBuffer] = []
     private(set) var dropped = 0
     /// レンズを替えている間は映像だけ止める。再生時は直前のコマが続く。
     var paused = false
@@ -57,12 +59,23 @@ final class Recorder {
         guard writer.status == .writing, w == width, h == height, let videoInput else { return false }
         if lastTime.isValid, time <= lastTime { return false }
         if videoInput.isReadyForMoreMediaData, videoInput.append(sample) { lastTime = time } else { dropped += 1 }
+        drainAudio()
         return first
     }
 
     func appendAudio(_ sample: CMSampleBuffer) {
-        guard writer.status == .writing, lastTime.isValid, let audioInput, audioInput.isReadyForMoreMediaData else { return }
-        audioInput.append(sample)
+        guard audioInput != nil else { return }
+        waitingAudio.append(sample)
+        if waitingAudio.count > 500 { waitingAudio.removeFirst() }
+        drainAudio()
+    }
+
+    private func drainAudio() {
+        guard writer.status == .writing, lastTime.isValid, let audioInput else { return }
+        while let next = waitingAudio.first, CMSampleBufferGetPresentationTimeStamp(next) <= lastTime, audioInput.isReadyForMoreMediaData {
+            audioInput.append(next)
+            waitingAudio.removeFirst()
+        }
     }
 
     func noteDrop() { if !paused { dropped += 1 } }
@@ -75,6 +88,7 @@ final class Recorder {
             done(false, error)
             return
         }
+        drainAudio()
         videoInput?.markAsFinished()
         audioInput?.markAsFinished()
         let writer = self.writer

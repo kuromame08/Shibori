@@ -414,8 +414,8 @@ struct ChangeLog {
     }
 
     mutating func add(_ f: DUMLFrame, phase: String, time: Double) {
-        // 姿勢と電池は常に変わるので残さない
-        if (f.commandSet == 0x04 && f.command == 0x05) || (f.commandSet == 0x05 && f.command == 0x06) { return }
+        // 姿勢・電池・モーターの負荷は常に変わるので残さない
+        if (f.commandSet == 0x04 && f.command == 0x6F) || (f.commandSet == 0x04 && f.command == 0x05) || (f.commandSet == 0x05 && f.command == 0x06) { return }
         let key = Key(sender: f.sender, set: f.commandSet, command: f.command, length: f.payload.count)
         guard last[key] != f.payload else { return }
         last[key] = f.payload
@@ -430,7 +430,8 @@ struct ChangeLog {
 struct AxisController {
     private let maxSpeed: Double           // 度/秒
     private let acceleration = 200.0       // 度/秒^2
-    private let delay: Double              // 命令してから映像に表れるまで（秒）
+    private let reaction: Double           // 命令してから首が動くまで（秒）
+    private var delay: Double              // 命令してから映像に表れるまで（秒）。映像の遅れを含む
     private let ratio: Double              // 命令した速さに対する、実際の速さ
     private let measured: Bool
     private var angle = 0.0                // 命令の積み上げから求めた首の向き
@@ -446,17 +447,20 @@ struct AxisController {
     /// response は測った反応。まだなら控えめな見込みを使う。
     init(maxSpeed: Double = 90, response: Response? = nil) {
         self.maxSpeed = maxSpeed
-        delay = min(max(response?.total ?? 0.35, 0.12), 1.8)
+        reaction = min(max(response?.total ?? 0.2, 0.05), 1.5)
+        delay = reaction + 0.08
         ratio = min(max(response?.ratio ?? 1, 0.3), 2.5)
         measured = response != nil
     }
 
-    /// error は画面中央からのずれ（度）。次に出す速度（度/秒）を返す。
-    mutating func update(error: Double, time: Double) -> Double {
+    /// error は画面中央からのずれ（度）、captured はその映像が撮られた時刻。次に出す速度（度/秒）を返す。
+    mutating func update(error: Double, time: Double, captured: Double) -> Double {
         if !measured { watch(error, time) }
         let dt = advance(time)
         // 今見えている映像は少し前のものなので、そのときの首の向きと合わせる
-        let seen = history[0].angle + error
+        let latency = min(max(time - captured, 0), 2.5)
+        delay += (max(latency + reaction, 0.12) - delay) * min(dt / 0.3, 1)
+        let seen = heading(at: captured - reaction) + error
         let pace = min(dt / 0.04, 1.5), quick = min(0.37 / delay, 1.3)
         let predicted = (subject ?? seen) + velocity * dt
         let miss = seen - predicted
@@ -479,8 +483,16 @@ struct AxisController {
         let dt = min(max(time - (history.last?.time ?? time - 0.04), 0.005), 0.2)
         angle += command * dt
         history.append((time, angle))
-        while history.count > 2, history[1].time <= time - delay { history.removeFirst() }
+        while history.count > 2, history[1].time < time - 4 { history.removeFirst() }
         return dt
+    }
+
+    /// その時刻に首がどこを向いていたか
+    private func heading(at time: Double) -> Double {
+        guard let first = history.first, let last = history.last, time > first.time else { return history.first?.angle ?? 0 }
+        guard time < last.time, let i = history.lastIndex(where: { $0.time <= time }), i + 1 < history.count else { return last.angle }
+        let a = history[i], b = history[i + 1]
+        return a.angle + (b.angle - a.angle) * (time - a.time) / max(b.time - a.time, 1e-6)
     }
 
     private mutating func steer(_ dt: Double) -> Double {
@@ -505,7 +517,7 @@ struct AxisController {
     }
 }
 
-/// 命令した首振りが、映像にいつ・どれだけ表れるか
+/// 命令した首振りに、首がいつ・どれだけ応えるか
 struct Response: Codable, Equatable {
     var delay: Double    // 動き始めるまで（秒）
     var lag: Double      // 速さが乗るまで（秒）

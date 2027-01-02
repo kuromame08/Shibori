@@ -66,7 +66,8 @@ final class Gimbal: NSObject, ObservableObject {
     @Published private(set) var response: Response?
     @Published private(set) var measuring = false
     @Published private(set) var measureResult: String?
-    private var samples: [Response.Sample] = []
+    private var samples: [(time: Double, angle: Double)] = []      // 撮られた時刻と、映像から分かった首の向き
+    private var orders: [(time: Double, speed: Double)] = []       // 命令した時刻と速さ
     private var measureTimer: Timer?
     private var measureSwing = 12.0          // 測るときの速さ（度/秒）
     private var yawAxis = AxisController()
@@ -82,7 +83,7 @@ final class Gimbal: NSObject, ObservableObject {
         super.init()
         if let d = UserDefaults.standard.data(forKey: "button") { button = try? JSONDecoder().decode(ButtonMapping.self, from: d) }
         if let d = UserDefaults.standard.data(forKey: "trigger") { learnedTrigger = try? JSONDecoder().decode(ButtonMapping.self, from: d) }
-        if let d = UserDefaults.standard.data(forKey: "response") { response = try? JSONDecoder().decode(Response.self, from: d) }
+        if let d = UserDefaults.standard.data(forKey: "response2") { response = try? JSONDecoder().decode(Response.self, from: d) }
         if let d = UserDefaults.standard.data(forKey: "wheel") { mapping = try? JSONDecoder().decode(WheelMapping.self, from: d) }
     }
 
@@ -206,8 +207,9 @@ final class Gimbal: NSObject, ObservableObject {
 
     var logText: String {
         let type = gimbalType.map { String(format: "0x%02X", $0) } ?? "不明"
-        return "Shibori 0.5.0 / 機種 \(type) / 受信 \(totals.bytes)バイト \(totals.frames)件 / 破損 \(parser.badFrames)件\n"
-            + "左右反転 \(invertYaw) 上下反転 \(invertPitch) ボタン \(useButtons)\n"
+        return "Shibori 0.6.0 / 機種 \(type) / 受信 \(totals.bytes)バイト \(totals.frames)件 / 破損 \(parser.badFrames)件\n"
+            + "左右反転 \(invertYaw) 上下反転 \(invertPitch) ボタン \(useButtons) "
+            + (response.map { String(format: "反応 %.2f+%.2f秒 %.2f倍\n", $0.delay, $0.lag, $0.ratio) } ?? "反応は未測定\n")
             + changes.lines.joined(separator: "\n")
             + (previousLog.isEmpty ? "" : "\n\n===== 前回の起動 =====\n" + previousLog)
     }
@@ -300,14 +302,14 @@ final class Gimbal: NSObject, ObservableObject {
     // MARK: 首振り
 
     /// 追尾のずれ（画面の大きさを1とする）と画角（度）を受け取る。nilは見失い。
-    func aim(_ offset: CGPoint?, fov: CGSize) {
+    func aim(_ offset: CGPoint?, fov: CGSize, captured: Double) {
         let now = Date().timeIntervalSinceReferenceDate
         if measuring {
             // 首が右へ向くと、止まっている物は画面の左へ動く
             if let offset {
                 // 望遠では画面から外れないよう、小さく振る
                 if samples.isEmpty { measureSwing = min(12, Double(fov.width) / 4) }
-                samples.append(.init(time: now, command: target.yaw * (invertYaw ? -1 : 1), angle: -Double(offset.x * fov.width)))
+                samples.append((captured, -Double(offset.x * fov.width)))
             }
             return
         }
@@ -325,8 +327,8 @@ final class Gimbal: NSObject, ObservableObject {
         if Date().timeIntervalSince(lastAim) > 1.8 { resetAxes() }
         lastAim = Date()
         aimCount += 1
-        let yaw = yawAxis.update(error: Double(offset.x * fov.width), time: now)
-        let pitch = pitchAxis.update(error: Double(offset.y * fov.height), time: now)
+        let yaw = yawAxis.update(error: Double(offset.x * fov.width), time: now, captured: captured)
+        let pitch = pitchAxis.update(error: Double(offset.y * fov.height), time: now, captured: captured)
         if !directionChecked {
             switch direction.check(error: Double(hypot(offset.x, offset.y)), moving: yaw != 0 || pitch != 0, time: now) {
             case .watching: break
@@ -367,6 +369,7 @@ final class Gimbal: NSObject, ObservableObject {
         guard canSend, !measuring else { return }
         trackingEnabled = false
         samples = []
+        orders = []
         measureResult = nil
         measuring = true
         note("反応の測定開始")
@@ -376,15 +379,24 @@ final class Gimbal: NSObject, ObservableObject {
             let t = Date().timeIntervalSince(start)
             if t > 8.5 || !self.canSend { timer.invalidate(); self.finishMeasuring(); return }
             let swing = self.measureSwing
-            self.drive(yaw: t < 1 ? 0 : t < 2 ? swing : t < 4.5 ? 0 : t < 5.5 ? -swing : 0, pitch: 0)
+            let speed = t < 1 ? 0 : t < 2 ? swing : t < 4.5 ? 0 : t < 5.5 ? -swing : 0
+            self.orders.append((Date().timeIntervalSinceReferenceDate, speed))
+            self.drive(yaw: speed, pitch: 0)
         }
     }
 
     private func finishMeasuring() {
         halt()
         measuring = false
-        let data = samples
+        // 映像が撮られた時刻に、どの速さを命令していたかを組にする
+        var i = 0
+        let data = samples.compactMap { s -> Response.Sample? in
+            guard let first = orders.first, s.time >= first.time else { return nil }
+            while i + 1 < orders.count, orders[i + 1].time <= s.time { i += 1 }
+            return Response.Sample(time: s.time, command: orders[i].speed, angle: s.angle)
+        }
         samples = []
+        orders = []
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let found = Response.fit(data)
             DispatchQueue.main.async { self?.accept(found, count: data.count) }
@@ -404,7 +416,7 @@ final class Gimbal: NSObject, ObservableObject {
             note("左右の向きを直した")
         }
         response = r
-        if let d = try? JSONEncoder().encode(r) { UserDefaults.standard.set(d, forKey: "response") }
+        if let d = try? JSONEncoder().encode(r) { UserDefaults.standard.set(d, forKey: "response2") }
         measureResult = String(format: "遅れ %.2f秒、速さ %.0f%%。この値で追尾します", r.total, r.ratio * 100)
     }
 
