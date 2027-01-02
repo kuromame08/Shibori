@@ -63,7 +63,7 @@ struct CameraScreen: View {
         .onAppear {
             camera.renderer.assist = assist
             camera.renderer.onAspect = { aspect = $0 }
-            camera.onTrack = { gimbal.aim($0, zoom: $1) }
+            camera.onTrack = { gimbal.aim($0, fov: $1) }
             gimbal.onWheel = { camera.zoomStep($0) }
             gimbal.onZoomDrive = { camera.zoomDrive($0) }
             gimbal.onPress = { cycleLens() }

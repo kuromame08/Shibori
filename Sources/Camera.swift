@@ -2,6 +2,7 @@ import AVFoundation
 import AVKit
 import Photos
 import UIKit
+import VideoToolbox
 import Vision
 
 // MARK: - 設定
@@ -126,6 +127,27 @@ struct Ranges: Equatable {
 
 // MARK: - カメラ
 
+/// 1台のカメラと、その映像の受け口
+private final class Feed {
+    let device: AVCaptureDevice
+    let input: AVCaptureDeviceInput
+    let output = AVCaptureVideoDataOutput()
+    /// 遅れの少ない標準プレビュー
+    let preview = AVCaptureVideoPreviewLayer()
+    /// フロントカメラだけで使う
+    let coordinator: AVCaptureDevice.RotationCoordinator?
+
+    init?(_ device: AVCaptureDevice) {
+        guard let input = try? AVCaptureDeviceInput(device: device) else { return nil }
+        self.device = device
+        self.input = input
+        coordinator = device.position == .front ? AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil) : nil
+        output.alwaysDiscardsLateVideoFrames = true
+    }
+
+    func serves(_ lens: Lens) -> Bool { device.deviceType == lens.type && device.position == lens.position }
+}
+
 final class Camera: NSObject, ObservableObject {
     @Published private(set) var settings = RecordSettings()
     @Published private(set) var lens = Lens.standard
@@ -144,22 +166,29 @@ final class Camera: NSObject, ObservableObject {
     @Published private(set) var histogram: [Float] = []
     @Published private(set) var freeBytes: Int64 = 0
     @Published private(set) var trackNote = ""
+    /// すぐに切り替えられるレンズの説明
+    @Published private(set) var warmNote = ""
     @Published private(set) var trackBox: CGRect?   // 左上原点、0...1
     @Published var message: String?
 
     let renderer: PreviewRenderer
     /// 追尾中のずれ（右・上が正）。nilなら見失いか停止。
-    var onTrack: ((CGPoint?, Double) -> Void)?
+    var onTrack: ((CGPoint?, CGSize) -> Void)?
 
-    private let session = AVCaptureSession()
+    private var session = AVCaptureSession()
     private let queue = DispatchQueue(label: "camera.session")
     private let frameQueue = DispatchQueue(label: "camera.frames", qos: .userInteractive)
-    private let audio = AVCaptureAudioDataOutput()
-    private let frames = AVCaptureVideoDataOutput()
+    private var audio = AVCaptureAudioDataOutput()
 
     // 以下は queue だけで使う
-    private var input: AVCaptureDeviceInput?
-    private var device: AVCaptureDevice? { input?.device }
+    private var feeds: [Feed] = []   // 起動しているカメラ。feed 以外は待機中
+    private var feed: Feed?
+    private var device: AVCaptureDevice? { feed?.device }
+    private var lensNow = Lens.standard
+    private var hasMic = false
+    private var wantsRunning = false
+    private var warmBlocked = false
+    private var coolUntil = Date.distantPast
     private var active = RecordSettings()
     private var wanted: [ExposureParam: Double] = [:]
     private var recency: [ExposureParam] = []
@@ -167,19 +196,19 @@ final class Camera: NSObject, ObservableObject {
     private var configured = false
     private var recording = false
     private var previewAngle: CGFloat = 0
-    private var coordinator: AVCaptureDevice.RotationCoordinator?   // フロントカメラだけで使う
 
     // 以下は frameQueue だけで使う
     private var frameCount = 0
     private var lastHistogram = 0
     private var analyzing = false
     private var recorder: Recorder?
+    private weak var liveOutput: AVCaptureOutput?
     private var photoWanted = false
     private let photoQueue = DispatchQueue(label: "camera.photo", qos: .utility)
     private lazy var photoContext = CIContext()   // photoQueue だけで使う
 
     // 以下は trackQueue だけで使う
-    private enum TrackStart { case point(CGPoint), automatic, center }
+    private enum TrackStart { case point(CGPoint), automatic, box(CGRect) }
     private let trackQueue = DispatchQueue(label: "camera.track", qos: .userInitiated)
     private var tracker: VNTrackObjectRequest?
     private var sequence = VNSequenceRequestHandler()
@@ -191,6 +220,11 @@ final class Camera: NSObject, ObservableObject {
     private var lastBox = CGRect.zero
     private var lastSeen = Date()
     private var isFront = false
+    private var transfer: VTPixelTransferSession?
+    private var pool: CVPixelBufferPool?
+    private var poolSize = CGSize.zero
+    private var lastFocus = Date.distantPast
+    private var focusedAt = CGPoint(x: -1, y: -1)
 
     private var timer: Timer?
     private var lastToggle = Date.distantPast
@@ -216,6 +250,7 @@ final class Camera: NSObject, ObservableObject {
             let mic = await AVCaptureDevice.requestAccess(for: .audio)
             if !mic { self.report("マイクが許可されていないため、音声なしで録画します") }
             self.queue.async {
+                self.wantsRunning = true
                 if !self.configured { self.setup(initial, audio: mic) }
                 if !self.session.isRunning { self.session.startRunning() }
             }
@@ -228,39 +263,262 @@ final class Camera: NSObject, ObservableObject {
     func stop() {
         timer?.invalidate()
         queue.async {
+            self.wantsRunning = false
             if self.recording { self.endRecording() }
             self.session.stopRunning()
         }
     }
 
     private func setup(_ initial: RecordSettings, audio: Bool) {
-        session.beginConfiguration()
-        session.sessionPreset = .inputPriority
-        session.automaticallyConfiguresCaptureDeviceForWideColor = false
-        if audio, let mic = AVCaptureDevice.default(for: .audio),
-           let micInput = try? AVCaptureDeviceInput(device: mic), session.canAddInput(micInput) {
-            session.addInput(micInput)
-        }
-        if let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
-           let cameraInput = try? AVCaptureDeviceInput(device: camera), session.canAddInput(cameraInput) {
-            session.addInput(cameraInput)
-            input = cameraInput
-        }
-        frames.alwaysDiscardsLateVideoFrames = true
-        frames.setSampleBufferDelegate(self, queue: frameQueue)
-        if session.canAddOutput(frames) {
-            session.addOutput(frames)
-        }
-        self.audio.setSampleBufferDelegate(self, queue: frameQueue)
-        if audio, session.canAddOutput(self.audio) { session.addOutput(self.audio) }
-        session.commitConfiguration()
-        configured = input != nil
-        NotificationCenter.default.addObserver(forName: AVCaptureSession.wasInterruptedNotification, object: session, queue: nil) { [weak self] _ in
+        hasMic = audio
+        let center = NotificationCenter.default
+        center.addObserver(forName: AVCaptureSession.wasInterruptedNotification, object: nil, queue: nil) { [weak self] _ in
             guard let self else { return }
             self.queue.async { if self.recording { self.endRecording() } }
         }
-        guard configured else { report("背面カメラを開けませんでした"); return }
-        if !apply(initial) { _ = apply(RecordSettings()) }
+        center.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: nil, queue: nil) { [weak self] note in
+            guard let self else { return }
+            let failed = note.object as AnyObject?
+            self.queue.async {
+                guard failed === self.session, self.wantsRunning else { return }
+                if self.recording { self.endRecording() }
+                // 複数カメラの同時起動が原因のことがあるので、1台で立て直す
+                self.warmBlocked = self.warmBlocked || self.feeds.count > 1
+                _ = self.open(self.lensNow, self.active)
+            }
+        }
+        configured = open(.standard, initial) || open(.standard, RecordSettings())
+        if !configured { report("背面カメラを開けませんでした") }
+    }
+
+    // MARK: 複数カメラの準備
+
+    private func camera(for lens: Lens) -> AVCaptureDevice? {
+        AVCaptureDevice.default(lens.type, for: .video, position: lens.position)
+    }
+
+    /// 切り替え順に入っているレンズ。今のレンズの次から並べる。
+    private func rotationLenses(from lens: Lens) -> [Lens] {
+        let names = (UserDefaults.standard.string(forKey: "lensCycle") ?? CameraScreen.defaultCycle).split(separator: ",").map(String.init)
+        let list = Lens.all.filter { names.contains($0.name) }
+        guard let i = list.firstIndex(of: lens) else { return list }
+        return Array(list[(i + 1)...] + list[..<i])
+    }
+
+    /// 今の映像を止めて、カメラの構成を作り直す。録画中は使わない。
+    private func open(_ lens: Lens, _ s: RecordSettings) -> Bool {
+        guard let main = camera(for: lens) else { return false }
+        let zoom = feed?.device == main && lens == lensNow ? main.videoZoomFactor : CGFloat(lens.zoom)
+        let sameCamera = feed?.device == main
+        close()
+
+        var devices = [main]
+        for l in rotationLenses(from: lens) {
+            if let d = camera(for: l), !devices.contains(d) { devices.append(d) }
+        }
+        let allowed = UserDefaults.standard.object(forKey: "warmLenses") as? Bool ?? true
+        var built: (AVCaptureSession, [Feed], AVCaptureAudioDataOutput)?
+        if allowed, !warmBlocked, Date() > coolUntil, devices.count > 1, AVCaptureMultiCamSession.isMultiCamSupported {
+            let sets = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInUltraWideCamera, .builtInWideAngleCamera, .builtInTelephotoCamera],
+                                                        mediaType: .video, position: .unspecified).supportedMultiCamDeviceSets
+            // 全部が無理なら、次に使う順で台数を減らして試す
+            for n in stride(from: devices.count, through: 2, by: -1) where built == nil {
+                let part = Array(devices.prefix(n))
+                guard sets.contains(where: { Set(part).isSubset(of: $0) }) else { continue }
+                built = build(part, s, multi: true)
+            }
+        }
+        if built == nil { built = build([main], s, multi: false) }
+        guard let (newSession, newFeeds, newAudio) = built, let first = newFeeds.first else { return false }
+
+        session = newSession
+        feeds = newFeeds
+        audio = newAudio
+        for f in feeds where f !== first {
+            relax(f.device)
+            if let l = rotationLenses(from: lens).first(where: { f.serves($0) }) { setZoom(f.device, CGFloat(l.zoom)) }
+        }
+        if !sameCamera { resetManual(); relax(main) }
+        setZoom(main, zoom)
+        rotateConnections()
+        activate(first, lens, s)
+        describeWarm(allowed: allowed, wanted: devices.count)
+        if wantsRunning { session.startRunning() }
+        return true
+    }
+
+    private func close() {
+        session.stopRunning()
+        session.beginConfiguration()
+        session.outputs.forEach { session.removeOutput($0) }
+        session.inputs.forEach { session.removeInput($0) }
+        session.commitConfiguration()
+        feeds = []
+        feed = nil
+    }
+
+    private func build(_ devices: [AVCaptureDevice], _ s: RecordSettings, multi: Bool) -> (AVCaptureSession, [Feed], AVCaptureAudioDataOutput)? {
+        let next = multi ? AVCaptureMultiCamSession() : AVCaptureSession()
+        let sound = AVCaptureAudioDataOutput()
+        next.beginConfiguration()
+        if !multi { next.sessionPreset = .inputPriority }
+        next.automaticallyConfiguresCaptureDeviceForWideColor = false
+        if hasMic, let mic = AVCaptureDevice.default(for: .audio), let micInput = try? AVCaptureDeviceInput(device: mic), next.canAddInput(micInput) {
+            next.addInput(micInput)
+            sound.setSampleBufferDelegate(self, queue: frameQueue)
+            if next.canAddOutput(sound) { next.addOutput(sound) }
+        }
+        var list: [Feed] = []
+        for device in devices {
+            guard let f = Feed(device), tune(device, s, multi: multi), attach(f, to: next) else { break }
+            // 接続で形式が変わることがあるので、もう一度合わせる
+            guard tune(device, s, multi: multi) else { break }
+            list.append(f)
+        }
+        let complete = list.count == devices.count
+        next.commitConfiguration()
+        var usable = complete && settle(list, s)
+        if let m = next as? AVCaptureMultiCamSession, m.hardwareCost > 1 || m.systemPressureCost > 1 { usable = false }
+        guard usable else {
+            next.beginConfiguration()
+            next.outputs.forEach { next.removeOutput($0) }
+            next.inputs.forEach { next.removeInput($0) }
+            next.commitConfiguration()
+            return nil
+        }
+        return (next, list, sound)
+    }
+
+    private func attach(_ f: Feed, to session: AVCaptureSession) -> Bool {
+        guard session.canAddInput(f.input) else { return false }
+        session.addInputWithNoConnections(f.input)
+        guard session.canAddOutput(f.output) else { return false }
+        session.addOutputWithNoConnections(f.output)
+        f.output.setSampleBufferDelegate(self, queue: frameQueue)
+        guard let port = f.input.ports(for: .video, sourceDeviceType: f.device.deviceType, sourceDevicePosition: f.device.position).first else { return false }
+        let connection = AVCaptureConnection(inputPorts: [port], output: f.output)
+        guard session.canAddConnection(connection) else { return false }
+        session.addConnection(connection)
+        f.preview.setSessionWithNoConnection(session)
+        let display = AVCaptureConnection(inputPort: port, videoPreviewLayer: f.preview)
+        guard session.canAddConnection(display) else { return false }
+        session.addConnection(display)
+        return true
+    }
+
+    private func detach(_ f: Feed) {
+        if let display = f.preview.connection { session.removeConnection(display) }
+        session.removeOutput(f.output)
+        session.removeInput(f.input)
+    }
+
+    /// カメラ本体を収録形式に合わせる。
+    private func tune(_ device: AVCaptureDevice, _ s: RecordSettings, multi: Bool) -> Bool {
+        guard let format = self.format(for: s, on: device, multi: multi), (try? device.lockForConfiguration()) != nil else { return false }
+        defer { device.unlockForConfiguration() }
+        let zoom = device.videoZoomFactor
+        if device.activeFormat != format { device.activeFormat = format }
+        device.activeColorSpace = s.color.space
+        device.activeVideoMinFrameDuration = s.rate.duration
+        device.activeVideoMaxFrameDuration = s.rate.duration
+        device.isSubjectAreaChangeMonitoringEnabled = false
+        device.videoZoomFactor = min(max(zoom, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
+        return true
+    }
+
+    /// 映像の受け口をそろえる。全カメラで同じ画素形式にして、録画中に切り替えても書き込めるようにする。
+    private func settle(_ list: [Feed], _ s: RecordSettings, pixel fixed: OSType? = nil) -> Bool {
+        let readable = Self.tenBit420 + [Self.tenBit422] + Self.eightBit
+        let order = fixed.map { [$0] } ?? (s.color.needs10bit || s.codec.isProRes ? readable : Array(readable.reversed()))
+        guard let pixel = order.first(where: { p in list.allSatisfy { $0.output.availableVideoPixelFormatTypes.contains(p) } }) else { return false }
+        for f in list {
+            f.output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pixel]
+            guard f.output.availableVideoCodecTypesForAssetWriter(writingTo: .mov).contains(s.codec.type) else { return false }
+            if let connection = f.output.connection(with: .video), connection.isVideoStabilizationSupported {
+                connection.preferredVideoStabilizationMode =
+                    f.device.activeFormat.isVideoStabilizationModeSupported(s.stabilization.mode) ? s.stabilization.mode : .off
+            }
+        }
+        return true
+    }
+
+    /// 起動済みのカメラを表示・録画の対象にする。
+    private func activate(_ f: Feed, _ lens: Lens, _ s: RecordSettings) {
+        feed = f
+        lensNow = lens
+        let output = f.output
+        let front = lens.isFront
+        frameQueue.async { self.liveOutput = output }
+        trackQueue.async { self.isFront = front }
+        renderer.setMirrored(front)
+        renderer.setPreviews(feeds.map(\.preview), active: f.preview)
+        adopt(s)
+        DispatchQueue.main.async { self.lens = lens }
+    }
+
+    private func setZoom(_ device: AVCaptureDevice, _ factor: CGFloat) {
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        device.videoZoomFactor = min(max(factor, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
+        device.unlockForConfiguration()
+    }
+
+    /// 待機中も明るさ・色・ピントを自動で合わせ続ける。
+    private func relax(_ device: AVCaptureDevice) {
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        defer { device.unlockForConfiguration() }
+        if device.exposureMode != .continuousAutoExposure, device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
+        if device.whiteBalanceMode != .continuousAutoWhiteBalance, device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { device.whiteBalanceMode = .continuousAutoWhiteBalance }
+        if device.focusMode != .continuousAutoFocus, device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
+        device.setExposureTargetBias(0, completionHandler: nil)
+    }
+
+    /// レンズごとに範囲が違うため、切り替えたら手動設定は自動に戻す。
+    private func resetManual() {
+        wanted = [:]
+        recency = []
+        angle = nil
+        DispatchQueue.main.async {
+            self.shutterAngle = nil
+            self.kelvin = nil
+            self.focusLocked = false
+            self.bias = 0
+        }
+    }
+
+    private func describeWarm(allowed: Bool, wanted count: Int) {
+        let names = Lens.all.filter { l in feeds.contains { $0.serves(l) } }.map(\.name).joined(separator: "・")
+        let text: String
+        if feeds.count > 1 {
+            text = "すぐ切り替わるレンズ: " + names + (feeds.count < count ? "（今の収録形式では、全部は同時に起動できません）" : "")
+        } else if !allowed || count < 2 {
+            text = ""
+        } else if Date() < coolUntil {
+            text = "本体が熱いため、カメラの待機を休んでいます"
+        } else {
+            text = "今の収録形式では、複数のカメラを同時に起動できません。4K・30fps以下のHEVCを試してください"
+        }
+        DispatchQueue.main.async { self.warmNote = text }
+    }
+
+    /// 切り替え順や待機の設定を変えたとき
+    func refreshWarm() {
+        queue.async {
+            guard self.configured, !self.recording else { return }
+            self.warmBlocked = false
+            _ = self.open(self.lensNow, self.active)
+        }
+    }
+
+    /// 熱くなったら、使っていないカメラを止める。
+    private func coolDown() {
+        guard feeds.count > 1, let feed else { return }
+        coolUntil = Date().addingTimeInterval(180)
+        session.beginConfiguration()
+        for f in feeds where f !== feed { detach(f) }
+        session.commitConfiguration()
+        feeds = [feed]
+        describeWarm(allowed: true, wanted: 2)
+        report("本体が熱くなったため、待機中のカメラを止めました。レンズの切り替えに少し時間がかかります")
     }
 
     private func report(_ text: String) { DispatchQueue.main.async { self.message = text } }
@@ -275,9 +533,9 @@ final class Camera: NSObject, ObservableObject {
         queue.async {
             guard self.configured else { return }
             let previous = self.active
-            if !self.apply(next) {
+            if !self.open(self.lensNow, next) {
                 self.report("\(next.resolution.rawValue)・\(next.rate.label)fps・\(next.color.rawValue)・\(next.codec.short) の組み合わせは、このレンズでは使えません")
-                _ = self.apply(previous)
+                _ = self.open(self.lensNow, previous)
             }
         }
     }
@@ -288,8 +546,9 @@ final class Camera: NSObject, ObservableObject {
     private static let eightBit = [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
 
-    private func format(for s: RecordSettings, on device: AVCaptureDevice) -> AVCaptureDevice.Format? {
+    private func format(for s: RecordSettings, on device: AVCaptureDevice, multi: Bool) -> AVCaptureDevice.Format? {
         let matches = device.formats.filter { f in
+            if multi && !f.isMultiCamSupported { return false }
             let size = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
             guard size.width == s.resolution.width, size.height == s.resolution.height else { return false }
             guard f.supportedColorSpaces.contains(s.color.space) else { return false }
@@ -312,40 +571,10 @@ final class Camera: NSObject, ObservableObject {
         return matches.max { score($0) < score($1) }
     }
 
-    private func apply(_ s: RecordSettings) -> Bool {
-        guard let device, let format = self.format(for: s, on: device) else { return false }
-        do {
-            try device.lockForConfiguration()
-            let zoom = device.videoZoomFactor
-            device.activeFormat = format
-            device.activeColorSpace = s.color.space
-            device.activeVideoMinFrameDuration = s.rate.duration
-            device.activeVideoMaxFrameDuration = s.rate.duration
-            device.isSubjectAreaChangeMonitoringEnabled = false
-            device.videoZoomFactor = min(max(zoom, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
-            device.unlockForConfiguration()
-        } catch {
-            report("カメラを設定できませんでした: \(error.localizedDescription)")
-            return false
-        }
-        if let connection = frames.connection(with: .video) {
-            if connection.isVideoStabilizationSupported {
-                connection.preferredVideoStabilizationMode =
-                    format.isVideoStabilizationModeSupported(s.stabilization.mode) ? s.stabilization.mode : .off
-            }
-        }
-        // プレビュー処理が読める画素形式だけを選ぶ
-        let readable = Self.tenBit420 + [Self.tenBit422] + Self.eightBit
-        let available = frames.availableVideoPixelFormatTypes
-        let ordered = s.color.needs10bit ? readable : Array(readable.reversed())
-        if recording {
-            // 録画の途中で画素形式が変わると書き込めないので、始めたときの形式を保つ
-            guard let used = frames.videoSettings[kCVPixelBufferPixelFormatTypeKey as String] as? OSType, available.contains(used) else { return false }
-        } else if let pixel = ordered.first(where: { available.contains($0) }) {
-            frames.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pixel]
-        }
-        guard frames.availableVideoCodecTypesForAssetWriter(writingTo: .mov).contains(s.codec.type) else { return false }
-        rotateConnections()
+    /// 今のカメラの範囲を画面に伝え、露出の設定を反映する。
+    private func adopt(_ s: RecordSettings) {
+        guard let device else { return }
+        let format = device.activeFormat
         active = s
         renderer.setColor(s.color)
 
@@ -369,89 +598,81 @@ final class Camera: NSObject, ObservableObject {
             if let data = try? JSONEncoder().encode(s) { UserDefaults.standard.set(data, forKey: "record") }
         }
         reapplyExposure()
-        return true
     }
 
     private func clampSeconds(_ v: Double, _ r: Ranges) -> Double { min(max(v, r.minSeconds), r.maxSeconds) }
 
     func select(_ next: Lens) {
         if next.sharesCamera(with: lens) {
-            // 同じカメラの中での切り替えはズームだけなので、録画中でもできる
+            // 同じカメラの中での切り替えはズームだけ
             lens = next
+            queue.async { self.lensNow = next }
             zoom(to: next.zoom)
             return
         }
-        // 追尾中なら、切り替えたあとに中央付近の相手を探し直す
-        let resume = trackBox != nil && !next.isFront && !lens.isFront
-        stopTracking()
+        let magnify = next.millimeters * next.zoom / (lens.millimeters * max(readout.zoom, 0.1))
+        let follow = trackBox != nil && !next.isFront && !lens.isFront
+        if !follow { stopTracking() }
         queue.async {
-            guard self.configured, let old = self.input else { return }
-            guard let camera = AVCaptureDevice.default(next.type, for: .video, position: next.position),
-                  let added = try? AVCaptureDeviceInput(device: camera) else {
-                self.report("\(next.name)のカメラが見つかりません"); return
-            }
-            if self.recording, self.format(for: self.active, on: camera) == nil {
-                self.report("\(next.name)は今の収録形式に対応していないため、録画中は切り替えられません"); return
-            }
-            // 切り替え中の乱れた映像を録画に入れない
-            self.frameQueue.sync { self.recorder?.paused = true }
-            let oldCoordinator = self.coordinator
-            let keptZoom = old.device.videoZoomFactor
-
-            func swap(from a: AVCaptureDeviceInput, to b: AVCaptureDeviceInput) -> Bool {
-                self.session.beginConfiguration()
-                self.session.removeInput(a)
-                let ok = self.session.canAddInput(b)
-                self.session.addInput(ok ? b : a)
-                self.session.commitConfiguration()
-                self.input = ok ? b : a
-                return ok
-            }
-
-            var ok = swap(from: old, to: added)
-            if ok {
-                self.coordinator = next.isFront ? AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: nil) : nil
-                // レンズごとに範囲が違うため、手動設定は自動に戻す
-                self.wanted = [:]
-                self.recency = []
-                self.angle = nil
-                if !self.apply(self.active) {
-                    if self.recording {
-                        _ = swap(from: added, to: old)
-                        self.coordinator = oldCoordinator
-                        ok = false
-                    } else {
-                        var fallback = RecordSettings()
-                        fallback.resolution = .hd
-                        fallback.rate = .f30
-                        self.report("\(next.name)では今の収録形式が使えないため、設定を変更しました")
-                        if !self.apply(RecordSettings()) { _ = self.apply(fallback) }
-                    }
+            guard self.configured, let old = self.feed else { return }
+            if let ready = self.feeds.first(where: { $0.serves(next) }) {
+                // 待機中のカメラなので、表示と録画の元を替えるだけ
+                self.resetManual()
+                self.setZoom(ready.device, CGFloat(next.zoom))
+                self.activate(ready, next, self.active)
+                self.relax(old.device)
+            } else if self.recording {
+                guard self.exchange(old, for: next) else { return }
+            } else if !self.open(next, self.active) {
+                var fallback = RecordSettings()
+                fallback.resolution = .hd
+                fallback.rate = .f30
+                if self.open(next, RecordSettings()) || self.open(next, fallback) {
+                    self.report("\(next.name)では今の収録形式が使えないため、設定を変更しました")
+                } else {
+                    _ = self.open(self.lensNow, self.active)
+                    self.report("\(next.name)に切り替えられませんでした")
                 }
             }
-            if !ok {
-                _ = self.apply(self.active)
-                self.report("\(next.name)に切り替えられませんでした")
-            }
-            let device = ok ? camera : old.device
-            let factor = ok ? CGFloat(next.zoom) : keptZoom
-            if (try? device.lockForConfiguration()) != nil {
-                device.videoZoomFactor = min(max(factor, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
-                device.unlockForConfiguration()
-            }
-            let front = self.coordinator != nil
-            self.trackQueue.async { self.isFront = front }
-            self.frameQueue.asyncAfter(deadline: .now() + 0.15) { self.recorder?.paused = false }
-            if resume, ok { self.trackQueue.asyncAfter(deadline: .now() + 0.5) { self.pending = .center } }
-            guard ok else { return }
-            DispatchQueue.main.async {
-                self.lens = next
-                self.shutterAngle = nil
-                self.kelvin = nil
-                self.focusLocked = false
-                self.bias = 0
-            }
+            if follow { self.trackQueue.asyncAfter(deadline: .now() + 0.12) { self.carryOver(magnify) } }
         }
+    }
+
+    /// 録画を続けたまま、待機していないカメラへ入れ替える。映像は一瞬止まる。
+    private func exchange(_ old: Feed, for next: Lens) -> Bool {
+        let multi = session is AVCaptureMultiCamSession
+        guard let device = camera(for: next), format(for: active, on: device, multi: multi) != nil, let added = Feed(device) else {
+            report("\(next.name)は今の収録形式に対応していないため、録画中は切り替えられません")
+            return false
+        }
+        let pixel = old.output.videoSettings[kCVPixelBufferPixelFormatTypeKey as String] as? OSType
+        frameQueue.sync { self.recorder?.paused = true }
+        defer { frameQueue.asyncAfter(deadline: .now() + 0.15) { self.recorder?.paused = false } }
+
+        session.beginConfiguration()
+        detach(old)
+        var ok = tune(device, active, multi: multi) && attach(added, to: session) && tune(device, active, multi: multi)
+        session.commitConfiguration()
+        ok = ok && settle([added], active, pixel: pixel)
+        if let m = session as? AVCaptureMultiCamSession, m.hardwareCost > 1 { ok = false }
+        if !ok {
+            session.beginConfiguration()
+            detach(added)
+            _ = attach(old, to: session)
+            session.commitConfiguration()
+            _ = settle([old], active, pixel: pixel)
+            rotateConnections()
+            report("\(next.name)に切り替えられませんでした")
+            return false
+        }
+        feeds.removeAll { $0 === old }
+        feeds.append(added)
+        resetManual()
+        relax(device)
+        setZoom(device, CGFloat(next.zoom))
+        rotateConnections()
+        activate(added, next, active)
+        return true
     }
 
     // MARK: 露出
@@ -639,16 +860,20 @@ final class Camera: NSObject, ObservableObject {
                 if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
                 return
             }
-            let p: CGPoint
-            switch self.previewAngle {
-            case 90: p = CGPoint(x: point.y, y: 1 - point.x)
-            case 180: p = CGPoint(x: 1 - point.x, y: 1 - point.y)
-            default: p = point
-            }
+            let p = self.sensorPoint(point)
             if device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.autoFocus) {
                 device.focusPointOfInterest = p
                 device.focusMode = .autoFocus
             }
+        }
+    }
+
+    /// 表示映像の位置を、カメラのセンサー上の位置に直す
+    private func sensorPoint(_ point: CGPoint) -> CGPoint {
+        switch previewAngle {
+        case 90: return CGPoint(x: point.y, y: 1 - point.x)
+        case 180: return CGPoint(x: 1 - point.x, y: 1 - point.y)
+        default: return point
         }
     }
 
@@ -693,22 +918,24 @@ final class Camera: NSObject, ObservableObject {
 
     func setInterfaceAngle(_ angle: CGFloat) {
         queue.async {
-            guard self.previewAngle != angle || self.coordinator != nil, !self.recording else { return }
+            guard self.previewAngle != angle || self.feed?.coordinator != nil, !self.recording else { return }
             self.previewAngle = angle
             self.rotateConnections()
         }
     }
 
     private func rotateConnections() {
-        let rotation = coordinator?.videoRotationAngleForHorizonLevelCapture ?? previewAngle
-        guard let connection = frames.connection(with: .video) else { return }
-        if connection.isVideoRotationAngleSupported(rotation) { connection.videoRotationAngle = rotation }
-        // フロントは画面だけ鏡写しにし（描画側で行う）、録画はそのままの向きで残す
-        if connection.isVideoMirroringSupported {
-            connection.automaticallyAdjustsVideoMirroring = false
-            connection.isVideoMirrored = false
+        for f in feeds {
+            guard let connection = f.output.connection(with: .video) else { continue }
+            let rotation = f.coordinator?.videoRotationAngleForHorizonLevelCapture ?? previewAngle
+            if let display = f.preview.connection, display.isVideoRotationAngleSupported(rotation) { display.videoRotationAngle = rotation }
+            if connection.isVideoRotationAngleSupported(rotation), connection.videoRotationAngle != rotation { connection.videoRotationAngle = rotation }
+            // フロントは画面だけ鏡写しにし（描画側で行う）、録画はそのままの向きで残す
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = false
+            }
         }
-        renderer.setMirrored(coordinator != nil)
     }
 
     // MARK: 録画
@@ -746,7 +973,7 @@ final class Camera: NSObject, ObservableObject {
     }
 
     private func beginRecording() {
-        guard session.isRunning, frames.connection(with: .video)?.isActive == true else {
+        guard session.isRunning, let frames = feed?.output, frames.connection(with: .video)?.isActive == true else {
             report("カメラの準備ができていません"); return
         }
         guard let video = frames.recommendedVideoSettings(forVideoCodecType: active.codec.type, assetWriterOutputFileType: .mov) as? [String: Any] else {
@@ -814,6 +1041,7 @@ final class Camera: NSObject, ObservableObject {
     private func refresh() {
         queue.async {
             guard let d = self.device else { return }
+            if self.feeds.count > 1, self.feeds.contains(where: { [.serious, .critical, .shutdown].contains($0.device.systemPressureState.level) }) { self.coolDown() }
             var r = Readout()
             r.aperture = Double(d.lensAperture)
             r.seconds = d.exposureDuration.seconds
@@ -850,7 +1078,7 @@ final class Camera: NSObject, ObservableObject {
     func stopTracking() {
         trackQueue.async {
             self.clearTracking()
-            DispatchQueue.main.async { self.trackBox = nil; self.trackNote = ""; self.onTrack?(nil, 1) }
+            DispatchQueue.main.async { self.trackBox = nil; self.trackNote = ""; self.onTrack?(nil, .zero) }
         }
     }
 
@@ -859,6 +1087,53 @@ final class Camera: NSObject, ObservableObject {
         template = nil
         pending = nil
         person = false
+    }
+
+    /// レンズを替えたとき、画角の違いに合わせて範囲を拡大・縮小し、同じ相手を追い続ける。
+    private func carryOver(_ magnify: Double) {
+        guard template != nil || tracker != nil else { return }
+        let m = CGFloat(magnify), b = lastBox
+        let moved = CGRect(x: 0.5 + (b.midX - 0.5) * m - b.width * m / 2, y: 0.5 + (b.midY - 0.5) * m - b.height * m / 2,
+                           width: b.width * m, height: b.height * m)
+        clearTracking()
+        pending = moved.intersects(Self.unit) && moved.width < 2 ? .box(moved) : .automatic
+    }
+
+    /// 追尾の計算を速くするため、長辺960画素の8bit映像に縮める。
+    private func shrink(_ buffer: CVPixelBuffer) -> CVPixelBuffer? {
+        let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
+        let ratio = min(1, 960 / Double(max(w, h)))
+        let width = Int(Double(w) * ratio) / 2 * 2, height = Int(Double(h) * ratio) / 2 * 2
+        if transfer == nil { VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &transfer) }
+        if pool == nil || poolSize != CGSize(width: width, height: height) {
+            poolSize = CGSize(width: width, height: height)
+            pool = nil
+            let attributes: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+            ]
+            CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &pool)
+        }
+        var out: CVPixelBuffer?
+        guard let transfer, let pool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out) == kCVReturnSuccess, let out,
+              VTPixelTransferSessionTransferImage(transfer, from: buffer, to: out) == noErr else { return nil }
+        return out
+    }
+
+    /// 追っている相手にピントを合わせ続ける。
+    private func focusFollow(_ box: CGRect) {
+        let p = CGPoint(x: box.midX, y: box.midY)
+        guard !isFront, Date().timeIntervalSince(lastFocus) > 0.6, hypot(p.x - focusedAt.x, p.y - focusedAt.y) > 0.08 else { return }
+        lastFocus = Date()
+        focusedAt = p
+        queue.async {
+            guard let d = self.device, d.focusMode != .locked, d.isFocusPointOfInterestSupported, d.isFocusModeSupported(.continuousAutoFocus),
+                  (try? d.lockForConfiguration()) != nil else { return }
+            d.focusPointOfInterest = self.sensorPoint(p)
+            d.focusMode = .continuousAutoFocus
+            d.unlockForConfiguration()
+        }
     }
 
     private static let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -899,7 +1174,12 @@ final class Camera: NSObject, ObservableObject {
             hit = humans.filter { $0.contains(p) }.max { $0.width * $0.height < $1.width * $1.height }
             person = hit != nil
             if hit == nil { hit = objects(in: buffer).filter { $0.contains(p) }.min { distance($0, p) < distance($1, p) } }
-        case .automatic, .center:
+        case .box(let r):
+            target = CGPoint(x: r.midX, y: r.midY)
+            hit = humans.filter { $0.contains(target) }.max { $0.width * $0.height < $1.width * $1.height }
+            person = hit != nil
+            if hit == nil { hit = r }
+        case .automatic:
             // 大きく、中央に近い人を選ぶ
             hit = humans.max { $0.width * $0.height * (1.2 - distance($0, middle)) < $1.width * $1.height * (1.2 - distance($1, middle)) }
             person = hit != nil
@@ -985,7 +1265,7 @@ final class Camera: NSObject, ObservableObject {
             let gaveUp = missing > 5
             if gaveUp { clearTracking() }
             DispatchQueue.main.async {
-                self.onTrack?(nil, 1)
+                self.onTrack?(nil, .zero)
                 self.trackNote = gaveUp ? "" : "探しています"
                 if gaveUp { self.trackBox = nil; self.message = "被写体を見失いました。もう一度選んでください" }
             }
@@ -993,15 +1273,23 @@ final class Camera: NSObject, ObservableObject {
         }
         lastBox = found
         lastSeen = Date()
+        focusFollow(found)
         let front = isFront
+        let wide = image.width > image.height
         let text = person ? "追尾中（人）" : "追尾中"
         DispatchQueue.main.async {
             self.trackBox = front ? CGRect(x: 1 - found.maxX, y: found.minY, width: found.width, height: found.height) : found
             self.trackNote = text
             // フロントは、上へ傾けると映る範囲が下がる
             self.onTrack?(CGPoint(x: found.midX - 0.5, y: (0.5 - found.midY) * (front ? -1 : 1)),
-                          max(1, self.readout.zoom * self.lens.millimeters / 24))
+                          self.fieldOfView(wide: wide))
         }
+    }
+
+    /// 今映っている範囲の横と縦の画角（度）
+    private func fieldOfView(wide: Bool) -> CGSize {
+        let f = FieldOfView.degrees(millimeters: lens.millimeters * max(readout.zoom, 0.1))
+        return wide ? CGSize(width: f.long, height: f.short) : CGSize(width: f.short, height: f.long)
     }
 
     /// 追尾用に、長辺320画素ほどへ縮めた明るさと色を取り出す。
@@ -1058,10 +1346,12 @@ final class Camera: NSObject, ObservableObject {
 
 extension Camera: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        if output === audio {
+        if output is AVCaptureAudioDataOutput {
             recorder?.appendAudio(sampleBuffer)
             return
         }
+        // 待機中のカメラの映像は使わない
+        guard output === liveOutput else { return }
         if let recorder {
             if recorder.appendVideo(sampleBuffer) { DispatchQueue.main.async { self.recordStart = Date() } }
             if recorder.error != nil { queue.async { if self.recording { self.endRecording() } } }
@@ -1079,13 +1369,13 @@ extension Camera: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDa
         let histogramTurn = frameCount - lastHistogram >= 6
         if histogramTurn { lastHistogram = frameCount }
         trackQueue.async {
-            self.updateTracking(buffer)
+            if self.pending != nil || self.template != nil || self.tracker != nil, let small = self.shrink(buffer) { self.updateTracking(small) }
             if histogramTurn { self.updateHistogram(buffer) }
             self.frameQueue.async { self.analyzing = false }
         }
     }
 
     func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        if output === frames { recorder?.noteDrop() }
+        if output === liveOutput { recorder?.noteDrop() }
     }
 }

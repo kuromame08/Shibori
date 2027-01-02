@@ -9,6 +9,7 @@ struct SettingsView: View {
     @Binding var speedInAngle: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var importing = false
+    @AppStorage("warmLenses") private var warmLenses = true
     @AppStorage("lensCycle") private var lensCycle = CameraScreen.defaultCycle
     @State private var lutName: String?
     @State private var lutError: String?
@@ -23,6 +24,8 @@ struct SettingsView: View {
                 guideSection
             }
             .navigationTitle("設定")
+            .onChange(of: warmLenses) { camera.refreshWarm() }
+            .onChange(of: lensCycle) { camera.refreshWarm() }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完了") { dismiss() } } }
             .fileImporter(isPresented: $importing, allowedContentTypes: [UTType(filenameExtension: "cube") ?? .data, .data]) { load($0) }
@@ -48,6 +51,8 @@ struct SettingsView: View {
 
     private var cycleSection: some View {
         Section {
+            Toggle("複数カメラの同時起動", isOn: $warmLenses).disabled(camera.isRecording)
+            if !camera.warmNote.isEmpty { Text(camera.warmNote).font(.footnote).foregroundStyle(.secondary) }
             ForEach(Lens.all) { l in
                 Toggle(l.name, isOn: Binding(get: { cycle.contains(l.name) }, set: { on in
                     var names = cycle
@@ -56,7 +61,7 @@ struct SettingsView: View {
                 }))
             }
         } header: { Text("ホイール押し込みで切り替えるレンズ") } footer: {
-            Text("押すたびに、オンのレンズを上から順に切り替えます。レンズの一覧では、順番が黄色い数字で付きます。録画中に別のカメラへ切り替えると、映像が一瞬止まります（音は続きます）。")
+            Text("押すたびに、オンのレンズを上から順に切り替えます。レンズの一覧では、順番が黄色い数字で付きます。「複数カメラの同時起動」をオンにすると、選んだレンズのカメラを全部起動しておくので、すぐ切り替わります。電池の減りと発熱は増えます。")
         }
     }
 

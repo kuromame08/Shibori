@@ -20,9 +20,9 @@ final class Gimbal: NSObject, ObservableObject {
     private let launched = Date()
     private var lastTrackNote = Date.distantPast
     @Published private(set) var hasLog = false
-    @Published var trackingEnabled = false { didSet { if !trackingEnabled { halt() } } }
-    @Published var invertYaw = UserDefaults.standard.bool(forKey: "invertYaw") { didSet { UserDefaults.standard.set(invertYaw, forKey: "invertYaw") } }
-    @Published var invertPitch = UserDefaults.standard.bool(forKey: "invertPitch") { didSet { UserDefaults.standard.set(invertPitch, forKey: "invertPitch") } }
+    @Published var trackingEnabled = false { didSet { if !trackingEnabled { halt() } else { yawAxis.reset(); pitchAxis.reset(); direction.reset() } } }
+    @Published var invertYaw = UserDefaults.standard.bool(forKey: "invertYaw") { didSet { UserDefaults.standard.set(invertYaw, forKey: "invertYaw"); directionChecked = false } }
+    @Published var invertPitch = UserDefaults.standard.bool(forKey: "invertPitch") { didSet { UserDefaults.standard.set(invertPitch, forKey: "invertPitch"); directionChecked = false } }
 
     @Published private(set) var gimbalType: UInt8?
     /// 録画ボタンと引き金を使う。Osmo Mobile 7と判明した場合は自動で有効になる。
@@ -58,7 +58,11 @@ final class Gimbal: NSObject, ObservableObject {
     private var sendTimer: Timer?
     private var searchTimer: Timer?
     private var lastHandle: HandleReport?
-    private var runaway = RunawayGuard()
+    private var direction = DirectionGuard()
+    private var directionChecked = UserDefaults.standard.bool(forKey: "directionChecked") { didSet { UserDefaults.standard.set(directionChecked, forKey: "directionChecked") } }
+    private var yawAxis = AxisController(maxSpeed: 90)
+    private var pitchAxis = AxisController(maxSpeed: 50)
+    private var aimCount = 0
     private static let service = CBUUID(string: "FFF0")
 
     override init() {
@@ -148,7 +152,7 @@ final class Gimbal: NSObject, ObservableObject {
                 self.note("学習失敗")
                 self.learnResult = self.frameCount == 0
                     ? "ジンバルからデータが届いていません"
-                    : "ホイールの信号を見つけられませんでした。受信ログを送ってください"
+                    : "7Pから回転の信号が届いていません"
             }
         }
     }
@@ -186,7 +190,7 @@ final class Gimbal: NSObject, ObservableObject {
 
     var logText: String {
         let type = gimbalType.map { String(format: "0x%02X", $0) } ?? "不明"
-        return "Shibori 0.2.0 / 機種 \(type) / 受信 \(totals.bytes)バイト \(totals.frames)件 / 破損 \(parser.badFrames)件\n"
+        return "Shibori 0.3.0 / 機種 \(type) / 受信 \(totals.bytes)バイト \(totals.frames)件 / 破損 \(parser.badFrames)件\n"
             + "左右反転 \(invertYaw) 上下反転 \(invertPitch) ボタン \(useButtons)\n"
             + changes.lines.joined(separator: "\n")
     }
@@ -260,31 +264,44 @@ final class Gimbal: NSObject, ObservableObject {
 
     // MARK: 首振り
 
-    /// 追尾のずれを受け取る。nilなら止める。
-    func aim(_ offset: CGPoint?, zoom: Double) {
-        guard trackingEnabled else { target = (0, 0); runaway.reset(); return }
+    /// 追尾のずれ（画面の大きさを1とする）と画角（度）を受け取る。nilは見失い。
+    func aim(_ offset: CGPoint?, fov: CGSize) {
+        let now = Date().timeIntervalSinceReferenceDate
+        guard trackingEnabled else { return }
         guard let offset else {
-            runaway.reset()
             // 一瞬の見失いでは急に止めず、減速しながら同じ向きに動かす
-            if Date().timeIntervalSince(lastAim) < 0.5 {
-                target = (target.yaw * 0.9, target.pitch * 0.9)
-                lastTarget = Date()
-            } else { target = (0, 0) }
+            if Date().timeIntervalSince(lastAim) < 0.8 {
+                drive(yaw: yawAxis.coast(time: now), pitch: pitchAxis.coast(time: now))
+            } else {
+                target = (0, 0)
+                yawAxis.reset()
+                pitchAxis.reset()
+            }
             return
         }
+        if Date().timeIntervalSince(lastAim) > 1 { yawAxis.reset(); pitchAxis.reset() }
         lastAim = Date()
-        let yaw = TrackingControl.speed(offset: offset.x, zoom: zoom)
-        let pitch = TrackingControl.speed(offset: offset.y, zoom: zoom, maxSpeed: 25)
-        if runaway.isRunningAway(error: hypot(offset.x, offset.y), moving: yaw != 0 || pitch != 0,
-                                 time: Date().timeIntervalSinceReferenceDate) {
-            runaway.reset()
-            trackingEnabled = false
-            notice = "被写体から離れたため追尾を止めました。設定の「首振りテスト」で向きを確かめてください"
-            return
+        aimCount += 1
+        let yaw = yawAxis.update(error: Double(offset.x * fov.width), time: now)
+        let pitch = pitchAxis.update(error: Double(offset.y * fov.height), time: now)
+        if !directionChecked {
+            switch direction.check(error: Double(hypot(offset.x, offset.y)), moving: yaw != 0 || pitch != 0, time: now) {
+            case .watching: break
+            case .correct:
+                directionChecked = true
+                note("首振りの向きを確認")
+            case .wrong:
+                trackingEnabled = false
+                note("向きが逆とみて停止")
+                notice = "首振りの向きが逆のようなので追尾を止めました。設定の「首振りテスト」で確かめてください"
+                return
+            }
         }
-        if Date().timeIntervalSince(lastTrackNote) > 0.5 {
+        let gap = Date().timeIntervalSince(lastTrackNote)
+        if gap > 0.5 {
+            note(String(format: "追尾 ずれ %.2f,%.2f 速度 %.0f,%.0f 画角 %.0f 毎秒%.0f回", offset.x, offset.y, yaw, pitch, fov.width, Double(aimCount) / gap))
             lastTrackNote = Date()
-            note(String(format: "追尾 ずれ %.2f,%.2f 速度 %.0f,%.0f 倍率 %.1f", offset.x, offset.y, yaw, pitch, zoom))
+            aimCount = 0
         }
         drive(yaw: yaw, pitch: pitch)
     }
@@ -299,9 +316,7 @@ final class Gimbal: NSObject, ObservableObject {
 
     private func drive(yaw: Double, pitch: Double) {
         guard canSend else { return }
-        // 急に速くすると映像がぶれて見失うので、速度の上げ方を抑える
-        func ease(_ now: Double, _ goal: Double) -> Double { abs(goal) < abs(now) ? goal : now + min(max(goal - now, -5), 5) }
-        target = (ease(target.yaw, invertYaw ? -yaw : yaw), ease(target.pitch, invertPitch ? -pitch : pitch))
+        target = (invertYaw ? -yaw : yaw, invertPitch ? -pitch : pitch)
         lastTarget = Date()
         guard sendTimer == nil else { return }
         sendTimer = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] _ in self?.tick() }

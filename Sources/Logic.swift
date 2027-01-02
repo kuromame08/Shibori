@@ -423,29 +423,79 @@ struct ChangeLog {
 
 // MARK: - 追尾の制御
 
-enum TrackingControl {
-    /// 画面中央からのずれ(-0.5...0.5、右と上が正)を首振り速度(度/秒)にする。ズームするほど遅くする。
-    static func speed(offset: Double, zoom: Double, maxSpeed: Double = 40) -> Double {
-        let dead = 0.04
-        guard abs(offset) > dead else { return 0 }
-        let v = (abs(offset) - dead) * 110 / max(1, zoom)
-        return (offset < 0 ? -1 : 1) * min(v, maxSpeed)
+/// 1軸ぶんの首振り制御。映像と通信の遅れを見込み、相手の動く速さを推定して先回りする。
+struct AxisController {
+    var maxSpeed = 90.0                    // 度/秒
+    private let acceleration = 200.0       // 度/秒^2
+    private let gain = 0.61
+    private let delay = 0.37               // 命令してから映像に表れるまでの見込み（秒）
+    private var angle = 0.0                // 命令の積み上げから求めた首の向き
+    private var history: [(time: Double, angle: Double)] = []
+    private var subject: Double?
+    private var velocity = 0.0
+    private(set) var command = 0.0
+
+    init(maxSpeed: Double = 90) { self.maxSpeed = maxSpeed }
+
+    mutating func reset() { self = AxisController(maxSpeed: maxSpeed) }
+
+    /// error は画面中央からのずれ（度）。次に出す速度（度/秒）を返す。
+    mutating func update(error: Double, time: Double) -> Double {
+        let dt = min(max(time - (history.last?.time ?? time - 0.04), 0.005), 0.2)
+        angle += command * dt
+        history.append((time, angle))
+        while history.count > 2, history[1].time <= time - delay { history.removeFirst() }
+        // 今見えている映像は少し前のものなので、そのときの首の向きと合わせる
+        let seen = history[0].angle + error
+        let pace = min(dt / 0.04, 1.5)
+        let predicted = (subject ?? seen) + velocity * dt
+        let miss = seen - predicted
+        subject = predicted + min(0.67 * pace, 0.9) * miss
+        velocity = min(max(velocity + 0.174 * pace * miss / dt, -maxSpeed), maxSpeed)
+        let ahead = (subject ?? seen) + velocity * delay - angle
+        let want = min(max(velocity + gain * ahead, -maxSpeed), maxSpeed)
+        let limit = acceleration * dt
+        command += min(max(want - command, -limit), limit)
+        return abs(command) > 0.6 ? command : 0
+    }
+
+    /// 一瞬見えなくなったとき、同じ向きに減速しながら動かす
+    mutating func coast(time: Double) -> Double {
+        let dt = min(max(time - (history.last?.time ?? time), 0), 0.2)
+        angle += command * dt
+        history.append((time, angle))
+        command *= 0.93
+        velocity *= 0.93
+        if let s = subject { subject = s + velocity * dt }
+        return abs(command) > 0.6 ? command : 0
     }
 }
 
-/// 向きの設定が逆だと被写体から離れ続ける。その状態を見つけて止めるための見張り。
-struct RunawayGuard {
+enum FieldOfView {
+    /// 焦点距離（35mm換算）と倍率から、16:9映像の長辺と短辺の画角（度）を求める
+    static func degrees(millimeters: Double) -> (long: Double, short: Double) {
+        let half = 18 / max(millimeters, 1)
+        return (2 * atan(half) * 180 / .pi, 2 * atan(half * 9 / 16) * 180 / .pi)
+    }
+}
+
+/// 向きの設定が逆だと、動かすほど被写体から離れる。正しいと確認できるまでの間だけ見張る。
+struct DirectionGuard {
     private var best = 1.0
     private var since: Double?
+    private var farthest = 0.0
 
-    mutating func reset() { best = 1; since = nil }
+    enum Verdict { case watching, correct, wrong }
 
-    /// time は秒。離れ続けていたら true
-    mutating func isRunningAway(error: Double, moving: Bool, time: Double) -> Bool {
-        guard moving else { reset(); return false }
+    mutating func reset() { self = DirectionGuard() }
+
+    mutating func check(error: Double, moving: Bool, time: Double) -> Verdict {
+        farthest = max(farthest, error)
+        if farthest > 0.12, error < 0.06 { return .correct }
+        guard moving else { since = nil; best = error; return .watching }
         if error < best { best = error; since = time }
-        guard let since else { self.since = time; return false }
-        return error > best + 0.2 && time - since > 1.0
+        guard let since else { self.since = time; return .watching }
+        return error > 0.35 && error > best + 0.2 && time - since > 2 ? .wrong : .watching
     }
 }
 
