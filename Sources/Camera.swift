@@ -1170,7 +1170,8 @@ final class Camera: NSObject, ObservableObject {
     /// レンズや倍率が変わったぶん、覚えている位置と大きさを合わせ直す。
     private func rescale(_ m: Double, _ image: TrackImage) {
         let b = lastBox, k = CGFloat(m)
-        lastBox = CGRect(x: 0.5 + (b.minX - 0.5) * k, y: 0.5 + (b.minY - 0.5) * k, width: b.width * k, height: b.height * k)
+        let left: CGFloat = 0.5 + (b.minX - 0.5) * k, top: CGFloat = 0.5 + (b.minY - 0.5) * k
+        lastBox = CGRect(x: left, y: top, width: b.width * k, height: b.height * k)
         template?.magnify(m, width: image.width, height: image.height)
         picker?.magnify(m)
         guard abs(log(m)) > 0.1 else { return }   // ゆっくりしたズームは追跡機能が自分で合わせる
@@ -1238,12 +1239,20 @@ final class Camera: NSObject, ObservableObject {
         let faces = VNDetectFaceRectanglesRequest()
         try? handler.perform([whole, faces])
         // 上半身にあたる範囲へ直す
-        let bodies = (whole.results ?? []).map { flip($0.boundingBox) }
-            .map { CGRect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height * 0.5) }
+        var bodies: [CGRect] = []
+        for seen in whole.results ?? [] {
+            let r = flip(seen.boundingBox)
+            bodies.append(CGRect(x: r.minX, y: r.minY, width: r.width, height: r.height / 2))
+        }
         if !bodies.isEmpty { return bodies }
-        return (faces.results ?? []).map { flip($0.boundingBox) }
-            .map { CGRect(x: $0.midX - $0.width * 1.2, y: $0.minY - $0.height * 0.3, width: $0.width * 2.4, height: $0.height * 3.2).intersection(Self.unit) }
-            .filter { !$0.isNull }
+        for seen in faces.results ?? [] {
+            let r = flip(seen.boundingBox)
+            let w: CGFloat = r.width * 2.4, h: CGFloat = r.height * 3.2
+            let top: CGFloat = r.minY - r.height * 0.3
+            let body = CGRect(x: r.midX - w / 2, y: top, width: w, height: h).intersection(Self.unit)
+            if !body.isNull { bodies.append(body) }
+        }
+        return bodies
     }
 
     /// 背景から浮いて見える物の範囲
