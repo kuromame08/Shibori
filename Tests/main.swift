@@ -134,18 +134,50 @@ var grew = true
 for i in 1...20 where growing?.update(scene(100, 90, size: 1 + Double(i) * 0.03)) == nil { grew = false }
 check(grew && (growing?.scale ?? 0) > 1.3, "近づいて大きくなっても追える")
 
-var away = RunawayGuard()
-var ran = false
-for i in 0..<20 { ran = away.isRunningAway(error: 0.1 + Double(i) * 0.02, moving: true, time: Double(i) * 0.1) || ran }
-check(ran, "被写体から離れ続けたら検知")
-away.reset()
-ran = false
-for i in 0..<20 { ran = away.isRunningAway(error: 0.4 - Double(i) * 0.02, moving: true, time: Double(i) * 0.1) || ran }
-check(!ran, "近づいている間は検知しない")
+func simulate(_ subject: (Double) -> Double, delay: Double, gain: Double) -> (peak: Double, late: Double) {
+    var control = AxisController()
+    let dt = 0.005, fov = 45.0
+    var t = 0.0, angle = 0.0, speed = 0.0, nextFrame = 0.0
+    var past: [(Double, Double)] = []
+    var commands: [(Double, Double)] = []
+    var peak = 0.0, late = 0.0
+    while t < 8 {
+        past.append((subject(t), angle))
+        if t >= nextFrame {
+            let p = past[max(0, past.count - 1 - Int(delay / 2 / dt))]
+            commands.append((t + delay / 2, control.update(error: p.0 - p.1, time: t)))
+            nextFrame += 0.04
+        }
+        while commands.count > 1, commands[1].0 <= t { commands.removeFirst() }
+        let goal = commands.first.map { $0.0 <= t ? $0.1 * gain : 0 } ?? 0
+        speed += (goal - speed) * dt / 0.15
+        angle += speed * dt
+        let e = abs(subject(t) - angle) / fov
+        peak = max(peak, e)
+        if t > 5 { late = max(late, e) }
+        t += dt
+    }
+    return (peak, late)
+}
+for (d, g) in [(0.2, 1.0), (0.3, 0.8), (0.3, 1.2), (0.45, 1.0)] {
+    let walk = simulate({ max(0, $0 - 0.5) * 15 }, delay: d, gain: g)
+    check(walk.peak < 0.35 && walk.late < 0.08, "歩く人を追い続ける（遅れ\(d)秒・速度\(g)倍）")
+    let step = simulate({ $0 > 0.5 ? 12 : 0 }, delay: d, gain: g)
+    check(step.peak < 0.35 && step.late < 0.05, "急な移動のあと中央で止まる（遅れ\(d)秒・速度\(g)倍）")
+}
+let fov = FieldOfView.degrees(millimeters: 24)
+check(abs(fov.long - 73.7) < 0.5 && abs(fov.short - 45.7) < 0.5, "画角")
+
+var direction = DirectionGuard()
+var verdict = DirectionGuard.Verdict.watching
+for i in 0..<40 where verdict == .watching { verdict = direction.check(error: 0.1 + Double(i) * 0.02, moving: true, time: Double(i) * 0.1) }
+check(verdict == .wrong, "逆向きを検知")
+direction.reset()
+verdict = .watching
+for i in 0..<40 where verdict == .watching { verdict = direction.check(error: max(0, 0.3 - Double(i) * 0.02), moving: true, time: Double(i) * 0.1) }
+check(verdict == .correct, "正しい向きを確認")
 
 check((try? CubeLUT(text: "LUT_3D_SIZE 2\n" + String(repeating: "0 0.5 1\n", count: 8)))?.rgba.count == 32, "LUT読み込み")
 check((try? CubeLUT(text: "LUT_3D_SIZE 3\n0 0 0")) == nil, "壊れたLUTを拒否")
-check(TrackingControl.speed(offset: 0.02, zoom: 1) == 0 && TrackingControl.speed(offset: -0.3, zoom: 1) < 0
-      && TrackingControl.speed(offset: 0.5, zoom: 1) == 40, "追尾速度")
 
 exit(failures == 0 ? 0 : 1)
