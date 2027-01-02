@@ -53,7 +53,7 @@ struct PreviewView: UIViewRepresentable {
         host.addSubview(camera.renderer.view)
         host.onAngle = { [weak camera] in camera?.setInterfaceAngle($0) }
         host.addInteraction(AVCaptureEventInteraction { [weak camera] event in
-            if event.phase == .ended { camera?.toggleRecording() }
+            if event.phase == .ended { camera?.pressRecordButton(.phone) }
         })
         return host
     }

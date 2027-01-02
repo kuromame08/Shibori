@@ -451,23 +451,27 @@ struct AxisController {
         let predicted = (subject ?? seen) + velocity * dt
         let miss = seen - predicted
         subject = predicted + min(0.67 * pace, 0.9) * miss
-        velocity = min(max(velocity + 0.174 * pace * miss / dt, -maxSpeed), maxSpeed)
-        let ahead = (subject ?? seen) + velocity * delay - angle
+        velocity = min(max(velocity + 0.174 * pace * pace * miss / dt, -maxSpeed), maxSpeed)
+        return steer(dt)
+    }
+
+    private mutating func steer(_ dt: Double) -> Double {
+        let ahead = (subject ?? angle) + velocity * delay - angle
         let want = min(max(velocity + gain * ahead, -maxSpeed), maxSpeed)
         let limit = acceleration * dt
         command += min(max(want - command, -limit), limit)
         return abs(command) > 0.6 ? command : 0
     }
 
-    /// 一瞬見えなくなったとき、同じ向きに減速しながら動かす
+    /// 見えない間も、最後に見た位置と速さから居場所を見込んで動かす
     mutating func coast(time: Double) -> Double {
         let dt = min(max(time - (history.last?.time ?? time), 0), 0.2)
         angle += command * dt
         history.append((time, angle))
-        command *= 0.93
-        velocity *= 0.93
-        if let s = subject { subject = s + velocity * dt }
-        return abs(command) > 0.6 ? command : 0
+        guard let s = subject else { return 0 }
+        velocity *= pow(0.5, dt)
+        subject = s + velocity * dt
+        return steer(dt)
     }
 }
 
@@ -518,13 +522,15 @@ struct TemplateTracker {
     private(set) var x: Double
     private(set) var y: Double
     private(set) var scale = 1.0
-    private let halfWidth: Double
-    private let halfHeight: Double
+    private var halfWidth: Double
+    private var halfHeight: Double
     private var vx = 0.0
     private var vy = 0.0
     private var original: Look     // 追い始めの見た目
     private var recent: Look       // 少しずつ更新する見た目
     private(set) var misses = 0
+    /// 追い始めの見た目との近さ。低いときは背景へ流れた疑いがある。
+    private(set) var fidelity: Float = 1
 
     /// 座標と大きさは左上原点の 0...1
     init?(image: TrackImage, centerX: Double, centerY: Double, width: Double, height: Double) {
@@ -620,7 +626,8 @@ struct TemplateTracker {
         y = best.y
         scale = best.scale
         // 最初の見た目から離れすぎない範囲で、今の見た目に合わせる
-        if best.score > 0.75, score(original, image, x, y, scale) > 0.45 {
+        fidelity = score(original, image, x, y, scale)
+        if best.score > 0.75, fidelity > 0.45 {
             let now = look(image, x, y, scale)
             for i in recent.luma.indices {
                 recent.luma[i] += (now.luma[i] - recent.luma[i]) * 0.08
@@ -631,11 +638,149 @@ struct TemplateTracker {
         return best.score
     }
 
+    /// 画角が m 倍に狭まったとき、中央を基準に位置と大きさを合わせる
+    mutating func magnify(_ m: Double, width: Int, height: Int) {
+        x = Double(width) / 2 + (x - Double(width) / 2) * m
+        y = Double(height) / 2 + (y - Double(height) / 2) * m
+        halfWidth *= m
+        halfHeight *= m
+        vx *= m
+        vy *= m
+    }
+
     /// 別の方法で見つかった位置に合わせ直す（0...1）
     mutating func move(toX nx: Double, y ny: Double, in image: TrackImage) {
         x = nx * Double(image.width)
         y = ny * Double(image.height)
         vx = 0
         vy = 0
+    }
+}
+
+/// 検出した人の中から、追っている本人を選ぶ。座標は左上原点の 0...1。
+struct PersonPicker {
+    struct Box: Equatable {
+        var x: Double, y: Double, width: Double, height: Double   // x, y は中心
+    }
+
+    private(set) var last: Box
+    private var vx = 0.0
+    private var vy = 0.0
+    private var look: [Float]
+    private var lastTime: Double
+    /// レンズを替えた直後は色味が変わるので、次に見つけたときに覚え直す
+    private var relearn = false
+
+    init(_ box: Box, look: [Float], time: Double) {
+        last = box
+        self.look = look
+        lastTime = time
+    }
+
+    /// 服などの明るさと色の分布。人の範囲の中央寄りだけを見る。
+    static func look(_ image: TrackImage, _ b: Box) -> [Float] {
+        var out = [Float](repeating: 0, count: 72)
+        let w = Double(image.width), h = Double(image.height)
+        let x0 = max(0, Int((b.x - b.width * 0.3) * w)), x1 = min(image.width - 1, Int((b.x + b.width * 0.3) * w))
+        let y0 = max(0, Int((b.y - b.height * 0.35) * h)), y1 = min(image.height - 1, Int((b.y + b.height * 0.45) * h))
+        guard x1 >= x0, y1 >= y0 else { return out }
+        for y in y0...y1 {
+            for x in x0...x1 {
+                let k = y * image.width + x
+                // 色は中間付近に集まるので、その範囲を細かく分ける
+                let cb = min(max((Int(image.cb[k]) - 80) / 12, 0), 7), cr = min(max((Int(image.cr[k]) - 80) / 12, 0), 7)
+                out[cb * 8 + cr] += 1
+                out[64 + Int(image.luma[k]) / 32] += 1
+            }
+        }
+        let n = Float((x1 - x0 + 1) * (y1 - y0 + 1))
+        return out.map { $0 / n }
+    }
+
+    /// 0...1。1に近いほど似ている。
+    static func likeness(_ a: [Float], _ b: [Float]) -> Double {
+        guard a.count == 72, b.count == 72 else { return 0 }
+        var color: Float = 0, light: Float = 0
+        for i in 0..<64 { color += (a[i] * b[i]).squareRoot() }
+        for i in 64..<72 { light += (a[i] * b[i]).squareRoot() }
+        return Double(color * 0.65 + light * 0.35)
+    }
+
+    /// 本人とみた番号を返し、位置と見た目を更新する。いなければ nil。
+    mutating func pick(_ boxes: [Box], looks: [[Float]], time: Double) -> Int? {
+        let missing = max(0, time - lastTime)
+        let reach = min(missing, 0.5)
+        let px = last.x + vx * reach, py = last.y + vy * reach
+        let allowance = 0.9 + missing * 2.5
+        var best: (index: Int, score: Double)?
+        for (i, b) in boxes.enumerated() {
+            let gap = hypot((b.x - px) / (last.width + 0.04), (b.y - py) / (last.height + 0.04))
+            let size = abs(log(max(b.height, 0.01) / max(last.height, 0.01)))
+            let like = relearn ? 0.7 : Self.likeness(look, looks[i])
+            let near = gap < allowance && size < 0.7 + missing
+            // 離れた場所でも、見た目がよく似ていれば本人とみる
+            guard near ? like > 0.3 : missing > 0.4 && like > 0.8 else { continue }
+            let score = like - 0.5 * min(gap / allowance, 1.5) - 0.2 * min(size, 1)
+            if score > (best?.score ?? -9) { best = (i, score) }
+        }
+        guard let best else { return nil }
+        let b = boxes[best.index]
+        let dt = max(missing, 0.005)
+        if missing < 0.3, !relearn {
+            let k = min(dt / 0.15, 1)
+            vx += ((b.x - last.x) / dt - vx) * k
+            vy += ((b.y - last.y) / dt - vy) * k
+        } else {
+            vx = 0
+            vy = 0
+        }
+        // ほかの人と重なっている間は、見た目を覚え直さない
+        let crowded = boxes.enumerated().contains { i, o in
+            i != best.index && abs(o.x - b.x) < (o.width + b.width) / 2 && abs(o.y - b.y) < (o.height + b.height) / 2
+        }
+        if relearn { look = looks[best.index] } else if !crowded {
+            for i in look.indices { look[i] += (looks[best.index][i] - look[i]) * 0.05 }
+        }
+        relearn = false
+        last = b
+        lastTime = time
+        return best.index
+    }
+
+    /// 人の検出が途切れている間、ほかの方法で分かった位置に合わせる
+    mutating func follow(_ b: Box) { last.x = b.x; last.y = b.y }
+
+    mutating func magnify(_ m: Double) {
+        last = Box(x: 0.5 + (last.x - 0.5) * m, y: 0.5 + (last.y - 0.5) * m, width: last.width * m, height: last.height * m)
+        // 画面の外に出たぶんは、端から入ってくるものとして待つ
+        last.x = min(max(last.x, 0), 1)
+        last.y = min(max(last.y, 0), 1)
+        vx = 0
+        vy = 0
+        if abs(log(m)) > 0.1 { relearn = true }
+    }
+}
+
+// MARK: - 録画ボタン
+
+/// 2回続けて押すと録画開始、録画中は1回で写真。録画はこのボタンでは止まらない。
+struct RecordButton {
+    enum Source: Hashable { case gimbal, phone }
+    enum Action { case none, startRecording, photo }
+
+    private var last: [Source: Double] = [:]
+    private var started = -10.0
+
+    mutating func press(_ source: Source, recording: Bool, time: Double) -> Action {
+        // ジンバルのボタンは、音量ボタンとしても同時に届くことがある
+        let echo = last.contains { $0.key != source && time - $0.value < 0.2 }
+        let gap = time - (last[source] ?? -10)
+        last[source] = time
+        // 始めた直後の押しすぎは無視する
+        if time - started < 0.7 { return .none }
+        if recording { return echo ? .none : .photo }
+        guard gap < 0.6 else { return .none }
+        started = time
+        return .startRecording
     }
 }

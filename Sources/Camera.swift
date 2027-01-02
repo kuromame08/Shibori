@@ -38,6 +38,10 @@ enum FrameRate: Int, CaseIterable, Codable, Identifiable {
     var id: Int { rawValue }
     var fps: Double { Double(rawValue) / 1000 }
     var label: String { rawValue % 1000 == 0 ? "\(rawValue / 1000)" : String(format: "%.2f", fps) }
+    /// カメラを動かす間隔。fast なら2倍の速さにする。
+    func sensorDuration(_ fast: Bool) -> CMTime {
+        fast ? CMTime(value: duration.value, timescale: duration.timescale * 2) : duration
+    }
     var duration: CMTime {
         switch self {
         case .f23976: return CMTime(value: 1001, timescale: 24000)
@@ -134,6 +138,8 @@ private final class Feed {
     let output = AVCaptureVideoDataOutput()
     /// 遅れの少ない標準プレビュー
     let preview = AVCaptureVideoPreviewLayer()
+    /// 収録の2倍の速さで撮って、表示の遅れを減らしている
+    var doubled = false
     /// フロントカメラだけで使う
     let coordinator: AVCaptureDevice.RotationCoordinator?
 
@@ -174,6 +180,8 @@ final class Camera: NSObject, ObservableObject {
     let renderer: PreviewRenderer
     /// 追尾中のずれ（右・上が正）。nilなら見失いか停止。
     var onTrack: ((CGPoint?, CGSize) -> Void)?
+    /// 受信ログに残す追尾の記録
+    var onLog: ((String) -> Void)?
 
     private var session = AVCaptureSession()
     private let queue = DispatchQueue(label: "camera.session")
@@ -188,6 +196,7 @@ final class Camera: NSObject, ObservableObject {
     private var hasMic = false
     private var wantsRunning = false
     private var warmBlocked = false
+    private var fastBlocked = false
     private var coolUntil = Date.distantPast
     private var active = RecordSettings()
     private var wanted: [ExposureParam: Double] = [:]
@@ -203,12 +212,16 @@ final class Camera: NSObject, ObservableObject {
     private var analyzing = false
     private var recorder: Recorder?
     private weak var liveOutput: AVCaptureOutput?
+    private var liveDevice: AVCaptureDevice?
+    private var liveMillimeters = 24.0
+    private var frameGap = 0.0               // 録画に残すコマの最小間隔（秒）
+    private var lastKept = CMTime.invalid
     private var photoWanted = false
     private let photoQueue = DispatchQueue(label: "camera.photo", qos: .utility)
     private lazy var photoContext = CIContext()   // photoQueue だけで使う
 
     // 以下は trackQueue だけで使う
-    private enum TrackStart { case point(CGPoint), automatic, box(CGRect) }
+    private enum TrackStart { case point(CGPoint), automatic }
     private let trackQueue = DispatchQueue(label: "camera.track", qos: .userInitiated)
     private var tracker: VNTrackObjectRequest?
     private var sequence = VNSequenceRequestHandler()
@@ -216,6 +229,14 @@ final class Camera: NSObject, ObservableObject {
     private var template: TemplateTracker?
     private var visionMisses = 0
     private var frameTurn = 0
+    private var following = false
+    private var picker: PersonPicker?
+    private var confirmed = Date.distantPast         // 最後に人として検出できた時刻
+    private var anchor: (buffer: CVPixelBuffer, image: TrackImage, box: CGRect)?
+    private var lastFocal = 0.0
+    private var lostAt: Date?
+    private var lastReport = Date.distantPast
+    private var reportCount = 0
     private var person = false
     private var lastBox = CGRect.zero
     private var lastSeen = Date()
@@ -228,6 +249,7 @@ final class Camera: NSObject, ObservableObject {
 
     private var timer: Timer?
     private var lastToggle = Date.distantPast
+    private var button = RecordButton()
 
     init(renderer: PreviewRenderer) {
         self.renderer = renderer
@@ -317,6 +339,7 @@ final class Camera: NSObject, ObservableObject {
             if let d = camera(for: l), !devices.contains(d) { devices.append(d) }
         }
         let allowed = UserDefaults.standard.object(forKey: "warmLenses") as? Bool ?? true
+        let fast = (UserDefaults.standard.object(forKey: "fastPreview") as? Bool ?? true) && !fastBlocked && Date() > coolUntil && s.rate.fps <= 30
         var built: (AVCaptureSession, [Feed], AVCaptureAudioDataOutput)?
         if allowed, !warmBlocked, Date() > coolUntil, devices.count > 1, AVCaptureMultiCamSession.isMultiCamSupported {
             let sets = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInUltraWideCamera, .builtInWideAngleCamera, .builtInTelephotoCamera],
@@ -325,10 +348,12 @@ final class Camera: NSObject, ObservableObject {
             for n in stride(from: devices.count, through: 2, by: -1) where built == nil {
                 let part = Array(devices.prefix(n))
                 guard sets.contains(where: { Set(part).isSubset(of: $0) }) else { continue }
-                built = build(part, s, multi: true)
+                if fast { built = build(part, s, multi: true, fast: true) }
+                if built == nil { built = build(part, s, multi: true, fast: false) }
             }
         }
-        if built == nil { built = build([main], s, multi: false) }
+        if built == nil, fast { built = build([main], s, multi: false, fast: true) }
+        if built == nil { built = build([main], s, multi: false, fast: false) }
         guard let (newSession, newFeeds, newAudio) = built, let first = newFeeds.first else { return false }
 
         session = newSession
@@ -357,7 +382,7 @@ final class Camera: NSObject, ObservableObject {
         feed = nil
     }
 
-    private func build(_ devices: [AVCaptureDevice], _ s: RecordSettings, multi: Bool) -> (AVCaptureSession, [Feed], AVCaptureAudioDataOutput)? {
+    private func build(_ devices: [AVCaptureDevice], _ s: RecordSettings, multi: Bool, fast: Bool) -> (AVCaptureSession, [Feed], AVCaptureAudioDataOutput)? {
         let next = multi ? AVCaptureMultiCamSession() : AVCaptureSession()
         let sound = AVCaptureAudioDataOutput()
         next.beginConfiguration()
@@ -370,9 +395,10 @@ final class Camera: NSObject, ObservableObject {
         }
         var list: [Feed] = []
         for device in devices {
-            guard let f = Feed(device), tune(device, s, multi: multi), attach(f, to: next) else { break }
+            guard let f = Feed(device), tune(device, s, multi: multi, fast: fast), attach(f, to: next) else { break }
             // 接続で形式が変わることがあるので、もう一度合わせる
-            guard tune(device, s, multi: multi) else { break }
+            guard tune(device, s, multi: multi, fast: fast) else { break }
+            f.doubled = fast
             list.append(f)
         }
         let complete = list.count == devices.count
@@ -413,14 +439,18 @@ final class Camera: NSObject, ObservableObject {
     }
 
     /// カメラ本体を収録形式に合わせる。
-    private func tune(_ device: AVCaptureDevice, _ s: RecordSettings, multi: Bool) -> Bool {
-        guard let format = self.format(for: s, on: device, multi: multi), (try? device.lockForConfiguration()) != nil else { return false }
+    private func tune(_ device: AVCaptureDevice, _ s: RecordSettings, multi: Bool, fast: Bool) -> Bool {
+        guard let format = self.format(for: s, on: device, multi: multi, fast: fast), (try? device.lockForConfiguration()) != nil else { return false }
         defer { device.unlockForConfiguration() }
+        // 速さのために可変絞りを失う形式は使わない
+        if fast, format.minLensAperture == format.maxLensAperture,
+           let usual = self.format(for: s, on: device, multi: multi, fast: false), usual.minLensAperture < usual.maxLensAperture { return false }
         let zoom = device.videoZoomFactor
         if device.activeFormat != format { device.activeFormat = format }
         device.activeColorSpace = s.color.space
-        device.activeVideoMinFrameDuration = s.rate.duration
-        device.activeVideoMaxFrameDuration = s.rate.duration
+        let duration = s.rate.sensorDuration(fast)
+        device.activeVideoMinFrameDuration = duration
+        device.activeVideoMaxFrameDuration = duration
         device.isSubjectAreaChangeMonitoringEnabled = false
         device.videoZoomFactor = min(max(zoom, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
         return true
@@ -448,7 +478,13 @@ final class Camera: NSObject, ObservableObject {
         lensNow = lens
         let output = f.output
         let front = lens.isFront
-        frameQueue.async { self.liveOutput = output }
+        let camera = f.device, millimeters = lens.millimeters, gap = f.doubled ? s.rate.duration.seconds * 0.75 : 0
+        frameQueue.async {
+            self.liveOutput = output
+            self.liveDevice = camera
+            self.liveMillimeters = millimeters
+            self.frameGap = gap
+        }
         trackQueue.async { self.isFront = front }
         renderer.setMirrored(front)
         renderer.setPreviews(feeds.map(\.preview), active: f.preview)
@@ -497,19 +533,36 @@ final class Camera: NSObject, ObservableObject {
         } else {
             text = "今の収録形式では、複数のカメラを同時に起動できません。4K・30fps以下のHEVCを試してください"
         }
-        DispatchQueue.main.async { self.warmNote = text }
+        let speed = feed.map { f in String(format: "カメラは毎秒%.0fコマで動作中", active.rate.fps * (f.doubled ? 2 : 1)) } ?? ""
+        let note = [text, speed].filter { !$0.isEmpty }.joined(separator: "\n")
+        DispatchQueue.main.async { self.warmNote = note }
     }
 
-    /// 切り替え順や待機の設定を変えたとき
+    /// 切り替え順、待機、表示の速さの設定を変えたとき
     func refreshWarm() {
         queue.async {
             guard self.configured, !self.recording else { return }
             self.warmBlocked = false
+            self.fastBlocked = false
             _ = self.open(self.lensNow, self.active)
         }
     }
 
     /// 熱くなったら、使っていないカメラを止める。
+    private func slowDown() {
+        fastBlocked = true
+        for f in feeds where f.doubled {
+            guard (try? f.device.lockForConfiguration()) != nil else { continue }
+            f.device.activeVideoMaxFrameDuration = active.rate.duration
+            f.device.activeVideoMinFrameDuration = active.rate.duration
+            f.device.unlockForConfiguration()
+            f.doubled = false
+        }
+        frameQueue.async { self.frameGap = 0 }
+        adopt(active)
+        describeWarm(allowed: true, wanted: feeds.count)
+    }
+
     private func coolDown() {
         guard feeds.count > 1, let feed else { return }
         coolUntil = Date().addingTimeInterval(180)
@@ -546,14 +599,15 @@ final class Camera: NSObject, ObservableObject {
     private static let eightBit = [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
 
-    private func format(for s: RecordSettings, on device: AVCaptureDevice, multi: Bool) -> AVCaptureDevice.Format? {
+    private func format(for s: RecordSettings, on device: AVCaptureDevice, multi: Bool, fast: Bool) -> AVCaptureDevice.Format? {
+        let fps = s.rate.fps * (fast ? 2 : 1)
         let matches = device.formats.filter { f in
             if multi && !f.isMultiCamSupported { return false }
             let size = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
             guard size.width == s.resolution.width, size.height == s.resolution.height else { return false }
             guard f.supportedColorSpaces.contains(s.color.space) else { return false }
             guard f.videoSupportedFrameRateRanges.contains(where: {
-                $0.minFrameRate <= s.rate.fps + 0.01 && $0.maxFrameRate >= s.rate.fps - 0.01
+                $0.minFrameRate <= fps + 0.01 && $0.maxFrameRate >= fps - 0.01
             }) else { return false }
             let pixel = CMFormatDescriptionGetMediaSubType(f.formatDescription)
             if s.codec.isProRes { return pixel == Self.tenBit422 }
@@ -586,7 +640,7 @@ final class Camera: NSObject, ObservableObject {
         }
         r.isos = Scale.isos(min: Double(format.minISO), max: Double(format.maxISO))
         r.minSeconds = format.minExposureDuration.seconds
-        r.maxSeconds = min(format.maxExposureDuration.seconds, s.rate.duration.seconds)
+        r.maxSeconds = min(format.maxExposureDuration.seconds, s.rate.sensorDuration(feed?.doubled == true).seconds)
         r.maxZoom = Double(min(device.maxAvailableVideoZoomFactor, 30))
 
         if let angle { wanted[.shutter] = clampSeconds(Scale.seconds(angle: angle, fps: s.rate.fps), r) }
@@ -610,9 +664,8 @@ final class Camera: NSObject, ObservableObject {
             zoom(to: next.zoom)
             return
         }
-        let magnify = next.millimeters * next.zoom / (lens.millimeters * max(readout.zoom, 0.1))
-        let follow = trackBox != nil && !next.isFront && !lens.isFront
-        if !follow { stopTracking() }
+        // 後ろのカメラどうしなら追尾を続ける。画角の違いは updateTracking で合わせる。
+        if next.isFront || lens.isFront { stopTracking() }
         queue.async {
             guard self.configured, let old = self.feed else { return }
             if let ready = self.feeds.first(where: { $0.serves(next) }) {
@@ -634,24 +687,25 @@ final class Camera: NSObject, ObservableObject {
                     self.report("\(next.name)に切り替えられませんでした")
                 }
             }
-            if follow { self.trackQueue.asyncAfter(deadline: .now() + 0.12) { self.carryOver(magnify) } }
         }
     }
 
     /// 録画を続けたまま、待機していないカメラへ入れ替える。映像は一瞬止まる。
     private func exchange(_ old: Feed, for next: Lens) -> Bool {
         let multi = session is AVCaptureMultiCamSession
-        guard let device = camera(for: next), format(for: active, on: device, multi: multi) != nil, let added = Feed(device) else {
+        guard let device = camera(for: next), format(for: active, on: device, multi: multi, fast: false) != nil, let added = Feed(device) else {
             report("\(next.name)は今の収録形式に対応していないため、録画中は切り替えられません")
             return false
         }
+        let fast = old.doubled && format(for: active, on: device, multi: multi, fast: true) != nil
+        added.doubled = fast
         let pixel = old.output.videoSettings[kCVPixelBufferPixelFormatTypeKey as String] as? OSType
         frameQueue.sync { self.recorder?.paused = true }
         defer { frameQueue.asyncAfter(deadline: .now() + 0.15) { self.recorder?.paused = false } }
 
         session.beginConfiguration()
         detach(old)
-        var ok = tune(device, active, multi: multi) && attach(added, to: session) && tune(device, active, multi: multi)
+        var ok = tune(device, active, multi: multi, fast: fast) && attach(added, to: session) && tune(device, active, multi: multi, fast: fast)
         session.commitConfiguration()
         ok = ok && settle([added], active, pixel: pixel)
         if let m = session as? AVCaptureMultiCamSession, m.hardwareCost > 1 { ok = false }
@@ -708,7 +762,7 @@ final class Camera: NSObject, ObservableObject {
         case .aperture:
             return min(max(wanted[p] ?? Double(device.lensAperture), Double(f.minLensAperture)), Double(f.maxLensAperture))
         case .shutter:
-            let longest = min(f.maxExposureDuration.seconds, active.rate.duration.seconds)
+            let longest = min(f.maxExposureDuration.seconds, active.rate.sensorDuration(feed?.doubled == true).seconds)
             return min(max(wanted[p] ?? device.exposureDuration.seconds, f.minExposureDuration.seconds), longest)
         case .iso:
             return min(max(wanted[p] ?? Double(device.iso), Double(f.minISO)), Double(f.maxISO))
@@ -950,6 +1004,17 @@ final class Camera: NSObject, ObservableObject {
         }
     }
 
+    /// ジンバルの録画ボタンやiPhoneの音量ボタン。2回で録画開始、録画中は1回で写真。止めるのは画面だけ。
+    func pressRecordButton(_ source: RecordButton.Source) {
+        switch button.press(source, recording: isRecording, time: Date().timeIntervalSinceReferenceDate) {
+        case .none: break
+        case .startRecording:
+            lastToggle = Date()
+            queue.async { if self.configured, !self.recording { self.beginRecording() } }
+        case .photo: takePhoto()
+        }
+    }
+
     /// 今映っているコマを写真として保存する。録画中でも録画は続く。
     func takePhoto() { frameQueue.async { self.photoWanted = true } }
 
@@ -976,8 +1041,12 @@ final class Camera: NSObject, ObservableObject {
         guard session.isRunning, let frames = feed?.output, frames.connection(with: .video)?.isActive == true else {
             report("カメラの準備ができていません"); return
         }
-        guard let video = frames.recommendedVideoSettings(forVideoCodecType: active.codec.type, assetWriterOutputFileType: .mov) as? [String: Any] else {
+        guard var video = frames.recommendedVideoSettings(forVideoCodecType: active.codec.type, assetWriterOutputFileType: .mov) as? [String: Any] else {
             report("この収録形式では録画を始められません"); return
+        }
+        if var detail = video[AVVideoCompressionPropertiesKey] as? [String: Any], detail[AVVideoExpectedSourceFrameRateKey] != nil {
+            detail[AVVideoExpectedSourceFrameRateKey] = Int(active.rate.fps.rounded())
+            video[AVVideoCompressionPropertiesKey] = detail
         }
         let hasMic = audio.connection(with: .audio) != nil
         let sound = hasMic ? audio.recommendedAudioSettingsForAssetWriter(writingTo: .mov) as? [String: Any] : nil
@@ -1042,6 +1111,7 @@ final class Camera: NSObject, ObservableObject {
         queue.async {
             guard let d = self.device else { return }
             if self.feeds.count > 1, self.feeds.contains(where: { [.serious, .critical, .shutdown].contains($0.device.systemPressureState.level) }) { self.coolDown() }
+            if let feed = self.feed, feed.doubled, [.serious, .critical, .shutdown].contains(d.systemPressureState.level) { self.slowDown() }
             var r = Readout()
             r.aperture = Double(d.lensAperture)
             r.seconds = d.exposureDuration.seconds
@@ -1087,16 +1157,29 @@ final class Camera: NSObject, ObservableObject {
         template = nil
         pending = nil
         person = false
+        following = false
+        picker = nil
+        anchor = nil
+        lostAt = nil
     }
 
-    /// レンズを替えたとき、画角の違いに合わせて範囲を拡大・縮小し、同じ相手を追い続ける。
-    private func carryOver(_ magnify: Double) {
-        guard template != nil || tracker != nil else { return }
-        let m = CGFloat(magnify), b = lastBox
-        let moved = CGRect(x: 0.5 + (b.midX - 0.5) * m - b.width * m / 2, y: 0.5 + (b.midY - 0.5) * m - b.height * m / 2,
-                           width: b.width * m, height: b.height * m)
-        clearTracking()
-        pending = moved.intersects(Self.unit) && moved.width < 2 ? .box(moved) : .automatic
+    private func record(_ text: String) { DispatchQueue.main.async { self.onLog?(text) } }
+
+    private static func center(_ r: CGRect) -> PersonPicker.Box { .init(x: r.midX, y: r.midY, width: r.width, height: r.height) }
+
+    /// レンズや倍率が変わったぶん、覚えている位置と大きさを合わせ直す。
+    private func rescale(_ m: Double, _ image: TrackImage) {
+        let b = lastBox, k = CGFloat(m)
+        lastBox = CGRect(x: 0.5 + (b.minX - 0.5) * k, y: 0.5 + (b.minY - 0.5) * k, width: b.width * k, height: b.height * k)
+        template?.magnify(m, width: image.width, height: image.height)
+        picker?.magnify(m)
+        guard abs(log(m)) > 0.1 else { return }   // ゆっくりしたズームは追跡機能が自分で合わせる
+        record(String(format: "画角が%.2f倍に変化", m))
+        anchor = nil
+        tracker = nil
+        confirmed = Date()
+        let visible = lastBox.intersection(Self.unit)
+        if !visible.isNull, visible.width > 0.02, visible.height > 0.02 { seed(visible, nil, newTemplate: false) }
     }
 
     /// 追尾の計算を速くするため、長辺960画素の8bit映像に縮める。
@@ -1124,7 +1207,7 @@ final class Camera: NSObject, ObservableObject {
     /// 追っている相手にピントを合わせ続ける。
     private func focusFollow(_ box: CGRect) {
         let p = CGPoint(x: box.midX, y: box.midY)
-        guard !isFront, Date().timeIntervalSince(lastFocus) > 0.6, hypot(p.x - focusedAt.x, p.y - focusedAt.y) > 0.08 else { return }
+        guard !isFront, Date().timeIntervalSince(lastFocus) > 1.5, hypot(p.x - focusedAt.x, p.y - focusedAt.y) > 0.15 else { return }
         lastFocus = Date()
         focusedAt = p
         queue.async {
@@ -1141,14 +1224,26 @@ final class Camera: NSObject, ObservableObject {
     /// Visionの座標（左下原点）と表示の座標（左上原点）を入れ替える
     private func flip(_ r: CGRect) -> CGRect { CGRect(x: r.minX, y: 1 - r.maxY, width: r.width, height: r.height) }
 
-    private func people(in buffer: CVPixelBuffer) -> [CGRect] {
-        let bodies = VNDetectHumanRectanglesRequest()
-        bodies.upperBodyOnly = false
+    /// 上半身を基準に人を探す。体の一部しか映っていなくても見つけられる。
+    /// thorough なら、全身や顔からも探す。
+    private func people(in buffer: CVPixelBuffer, thorough: Bool) -> [CGRect] {
+        let handler = VNImageRequestHandler(cvPixelBuffer: buffer, options: [:])
+        let upper = VNDetectHumanRectanglesRequest()
+        upper.upperBodyOnly = true
+        try? handler.perform([upper])
+        let found = (upper.results ?? []).filter { $0.confidence > 0.3 }.map { flip($0.boundingBox) }
+        guard found.isEmpty, thorough else { return found }
+        let whole = VNDetectHumanRectanglesRequest()
+        whole.upperBodyOnly = false
         let faces = VNDetectFaceRectanglesRequest()
-        try? VNImageRequestHandler(cvPixelBuffer: buffer, options: [:]).perform([bodies, faces])
-        let found = (bodies.results ?? []).map(\.boundingBox)
-        // 体が見つからないときだけ顔を使う
-        return (found.isEmpty ? (faces.results ?? []).map(\.boundingBox) : found).map(flip)
+        try? handler.perform([whole, faces])
+        // 上半身にあたる範囲へ直す
+        let bodies = (whole.results ?? []).map { flip($0.boundingBox) }
+            .map { CGRect(x: $0.minX, y: $0.minY, width: $0.width, height: $0.height * 0.5) }
+        if !bodies.isEmpty { return bodies }
+        return (faces.results ?? []).map { flip($0.boundingBox) }
+            .map { CGRect(x: $0.midX - $0.width * 1.2, y: $0.minY - $0.height * 0.3, width: $0.width * 2.4, height: $0.height * 3.2).intersection(Self.unit) }
+            .filter { !$0.isNull }
     }
 
     /// 背景から浮いて見える物の範囲
@@ -1163,7 +1258,7 @@ final class Camera: NSObject, ObservableObject {
 
     private func beginTracking(_ start: TrackStart, _ buffer: CVPixelBuffer) {
         let middle = CGPoint(x: 0.5, y: 0.5)
-        let humans = people(in: buffer)
+        let humans = people(in: buffer, thorough: true)
         var hit: CGRect?
         var target = middle
         var label = ""
@@ -1174,11 +1269,6 @@ final class Camera: NSObject, ObservableObject {
             hit = humans.filter { $0.contains(p) }.max { $0.width * $0.height < $1.width * $1.height }
             person = hit != nil
             if hit == nil { hit = objects(in: buffer).filter { $0.contains(p) }.min { distance($0, p) < distance($1, p) } }
-        case .box(let r):
-            target = CGPoint(x: r.midX, y: r.midY)
-            hit = humans.filter { $0.contains(target) }.max { $0.width * $0.height < $1.width * $1.height }
-            person = hit != nil
-            if hit == nil { hit = r }
         case .automatic:
             // 大きく、中央に近い人を選ぶ
             hit = humans.max { $0.width * $0.height * (1.2 - distance($0, middle)) < $1.width * $1.height * (1.2 - distance($1, middle)) }
@@ -1194,7 +1284,17 @@ final class Camera: NSObject, ObservableObject {
         lastBox = box
         lastSeen = Date()
         frameTurn = 0
-        seed(box, grayImage(buffer), newTemplate: true)
+        following = true
+        lostAt = nil
+        anchor = nil
+        confirmed = Date()
+        let image = grayImage(buffer)
+        seed(box, image, newTemplate: true)
+        if person, let image {
+            let b = Self.center(box)
+            picker = PersonPicker(b, look: PersonPicker.look(image, b), time: Date().timeIntervalSinceReferenceDate)
+        } else { picker = nil }
+        record("追い始め \(label) 人\(humans.count)")
         DispatchQueue.main.async { self.trackNote = label }
     }
 
@@ -1212,20 +1312,92 @@ final class Camera: NSObject, ObservableObject {
         }
     }
 
-    private func updateTracking(_ buffer: CVPixelBuffer) {
-        if let start = pending { pending = nil; beginTracking(start, buffer) }
-        guard template != nil || tracker != nil, let image = grayImage(buffer) else { return }
+    private func updateTracking(_ buffer: CVPixelBuffer, focal: Double) {
+        if let start = pending {
+            pending = nil
+            beginTracking(start, buffer)
+            lastFocal = focal
+        }
+        guard following, let image = grayImage(buffer) else { return }
+        if lastFocal > 0, abs(focal / lastFocal - 1) > 0.001 { rescale(focal / lastFocal, image) }
+        lastFocal = focal
         frameTurn += 1
+        reportCount += 1
+        let clock = Date().timeIntervalSinceReferenceDate
+        let missing = Date().timeIntervalSince(lastSeen)
 
-        // 1. 覚えた見た目で探す
-        var look: CGRect?
-        var lookScore: Float = 0
-        if let score = template?.update(image), let b = template?.box(in: image) {
-            look = CGRect(x: b.x, y: b.y, width: b.width, height: b.height)
-            lookScore = score
+        var box: CGRect?
+        var source = ""
+        var crowd = 0
+        if person {
+            // 人は毎コマ検出し、位置と服の色から本人を選ぶ
+            let humans = people(in: buffer, thorough: missing > 0.2 && frameTurn % 4 == 0)
+            crowd = humans.count
+            let boxes = humans.map(Self.center)
+            if let i = picker?.pick(boxes, looks: boxes.map { PersonPicker.look(image, $0) }, time: clock) {
+                box = humans[i]
+                source = "検出"
+                confirmed = Date()
+                anchor = (buffer, image, humans[i])
+                tracker = nil
+                template = nil
+            } else if Date().timeIntervalSince(confirmed) > 2.5 {
+                // 人と確かめられないまま追い続けると、背景を追ってしまう
+                tracker = nil
+                template = nil
+            } else if let last = anchor {
+                // 検出が途切れた瞬間に、直前のコマから見た目での追跡へ引き継ぐ
+                anchor = nil
+                seed(last.box, last.image, newTemplate: true)
+                if let request = tracker { try? sequence.perform([request], on: last.buffer) }
+            }
+        }
+        if box == nil, let b = followLook(buffer, image) {
+            box = b
+            source = "見た目"
+            picker?.follow(Self.center(b))
         }
 
-        // 2. Appleの追跡機能
+        if Date().timeIntervalSince(lastReport) > 1 {
+            record(String(format: "解析 %@ 人%d 毎秒%d回 焦点%.0fmm", box == nil ? "なし" : source, crowd, reportCount, focal))
+            lastReport = Date()
+            reportCount = 0
+        }
+        guard let found = box?.intersection(Self.unit), !found.isNull, found.width > 0.005 else {
+            if lostAt == nil { lostAt = Date(); record(String(format: "見失い 位置%.2f,%.2f 人%d", lastBox.midX, lastBox.midY, crowd)) }
+            let gaveUp = missing > 30
+            if gaveUp { clearTracking() }
+            DispatchQueue.main.async {
+                self.onTrack?(nil, .zero)
+                self.trackNote = gaveUp ? "" : "探しています"
+                if gaveUp { self.trackBox = nil; self.message = "被写体を見失いました。もう一度選んでください" }
+            }
+            return
+        }
+        if let since = lostAt { record(String(format: "再発見 %.1f秒後 %@", Date().timeIntervalSince(since), source)); lostAt = nil }
+        lastBox = found
+        lastSeen = Date()
+        focusFollow(found)
+        let front = isFront
+        let angles = FieldOfView.degrees(millimeters: focal)
+        let fov = image.width > image.height ? CGSize(width: angles.long, height: angles.short) : CGSize(width: angles.short, height: angles.long)
+        let text = person ? "追尾中（人）" : "追尾中"
+        DispatchQueue.main.async {
+            self.trackBox = front ? CGRect(x: 1 - found.maxX, y: found.minY, width: found.width, height: found.height) : found
+            self.trackNote = text
+            // フロントは、上へ傾けると映る範囲が下がる
+            self.onTrack?(CGPoint(x: found.midX - 0.5, y: (0.5 - found.midY) * (front ? -1 : 1)), fov)
+        }
+    }
+
+    /// 覚えた見た目と、Appleの追跡機能を突き合わせて追う。
+    private func followLook(_ buffer: CVPixelBuffer, _ image: TrackImage) -> CGRect? {
+        var look: CGRect?
+        var trusted = false
+        if let score = template?.update(image), let b = template?.box(in: image) {
+            look = CGRect(x: b.x, y: b.y, width: b.width, height: b.height)
+            trusted = score > 0.75 && (template?.fidelity ?? 0) > 0.6
+        }
         var vision: CGRect?
         if let request = tracker {
             do {
@@ -1238,58 +1410,14 @@ final class Camera: NSObject, ObservableObject {
             } catch { visionMisses = 99 }
             if visionMisses > 8 { tracker = nil }
         }
-
-        // 3. 2つの結果を突き合わせる
-        var box: CGRect?
         if let v = vision, let l = look {
-            if distance(v, CGPoint(x: l.midX, y: l.midY)) < 0.12 { box = v }
-            else if lookScore > 0.75 { box = l; seed(l, image, newTemplate: false) }   // 背景へ流れた追跡を戻す
-            else { box = v; template?.move(toX: v.midX, y: v.midY, in: image) }
-        } else {
-            box = vision ?? look
-            if look != nil, vision == nil, tracker == nil, frameTurn % 15 == 0, let l = look { seed(l, image, newTemplate: false) }
+            if distance(v, CGPoint(x: l.midX, y: l.midY)) < 0.12 { return v }
+            if trusted { seed(l, image, newTemplate: false); return l }   // 背景へ流れた追跡を戻す
+            template?.move(toX: v.midX, y: v.midY, in: image)
+            return v
         }
-
-        // 4. 人なら、ときどき検出し直してずれを直し、見失ったら探し直す
-        let missing = Date().timeIntervalSince(lastSeen)
-        if person, box == nil ? frameTurn % 4 == 0 : frameTurn % 15 == 0 {
-            let near = CGPoint(x: (box ?? lastBox).midX, y: (box ?? lastBox).midY)
-            let limit: CGFloat = box == nil ? 0.25 + CGFloat(missing) * 0.3 : 0.2
-            if let again = people(in: buffer).filter({ distance($0, near) < limit }).min(by: { distance($0, near) < distance($1, near) }) {
-                box = again
-                seed(again, image, newTemplate: false)
-            }
-        }
-
-        guard let found = box?.intersection(Self.unit), !found.isNull, found.width > 0.005 else {
-            let gaveUp = missing > 5
-            if gaveUp { clearTracking() }
-            DispatchQueue.main.async {
-                self.onTrack?(nil, .zero)
-                self.trackNote = gaveUp ? "" : "探しています"
-                if gaveUp { self.trackBox = nil; self.message = "被写体を見失いました。もう一度選んでください" }
-            }
-            return
-        }
-        lastBox = found
-        lastSeen = Date()
-        focusFollow(found)
-        let front = isFront
-        let wide = image.width > image.height
-        let text = person ? "追尾中（人）" : "追尾中"
-        DispatchQueue.main.async {
-            self.trackBox = front ? CGRect(x: 1 - found.maxX, y: found.minY, width: found.width, height: found.height) : found
-            self.trackNote = text
-            // フロントは、上へ傾けると映る範囲が下がる
-            self.onTrack?(CGPoint(x: found.midX - 0.5, y: (0.5 - found.midY) * (front ? -1 : 1)),
-                          self.fieldOfView(wide: wide))
-        }
-    }
-
-    /// 今映っている範囲の横と縦の画角（度）
-    private func fieldOfView(wide: Bool) -> CGSize {
-        let f = FieldOfView.degrees(millimeters: lens.millimeters * max(readout.zoom, 0.1))
-        return wide ? CGSize(width: f.long, height: f.short) : CGSize(width: f.short, height: f.long)
+        if let l = look, tracker == nil, trusted, frameTurn % 15 == 0 { seed(l, image, newTemplate: false) }
+        return vision ?? look
     }
 
     /// 追尾用に、長辺320画素ほどへ縮めた明るさと色を取り出す。
@@ -1353,7 +1481,12 @@ extension Camera: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDa
         // 待機中のカメラの映像は使わない
         guard output === liveOutput else { return }
         if let recorder {
-            if recorder.appendVideo(sampleBuffer) { DispatchQueue.main.async { self.recordStart = Date() } }
+            // 2倍の速さで撮っているときは、1コマおきに残す
+            let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            if frameGap == 0 || !lastKept.isValid || abs((time - lastKept).seconds) > frameGap {
+                lastKept = time
+                if recorder.appendVideo(sampleBuffer) { DispatchQueue.main.async { self.recordStart = Date() } }
+            }
             if recorder.error != nil { queue.async { if self.recording { self.endRecording() } } }
         }
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
@@ -1368,8 +1501,9 @@ extension Camera: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDa
         analyzing = true
         let histogramTurn = frameCount - lastHistogram >= 6
         if histogramTurn { lastHistogram = frameCount }
+        let focal = liveMillimeters * Double(liveDevice?.videoZoomFactor ?? 1)
         trackQueue.async {
-            if self.pending != nil || self.template != nil || self.tracker != nil, let small = self.shrink(buffer) { self.updateTracking(small) }
+            if self.pending != nil || self.following, let small = self.shrink(buffer) { self.updateTracking(small, focal: focal) }
             if histogramTurn { self.updateHistogram(buffer) }
             self.frameQueue.async { self.analyzing = false }
         }

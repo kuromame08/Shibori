@@ -18,6 +18,7 @@ final class Gimbal: NSObject, ObservableObject {
     /// 画面の再描画を増やさないよう、変更は通知しない
     private var changes = ChangeLog()
     private let launched = Date()
+    private let previousLog = UserDefaults.standard.string(forKey: "lastLog") ?? ""
     private var lastTrackNote = Date.distantPast
     @Published private(set) var hasLog = false
     @Published var trackingEnabled = false { didSet { if !trackingEnabled { halt() } else { yawAxis.reset(); pitchAxis.reset(); direction.reset() } } }
@@ -190,10 +191,16 @@ final class Gimbal: NSObject, ObservableObject {
 
     var logText: String {
         let type = gimbalType.map { String(format: "0x%02X", $0) } ?? "不明"
-        return "Shibori 0.3.0 / 機種 \(type) / 受信 \(totals.bytes)バイト \(totals.frames)件 / 破損 \(parser.badFrames)件\n"
+        return "Shibori 0.4.0 / 機種 \(type) / 受信 \(totals.bytes)バイト \(totals.frames)件 / 破損 \(parser.badFrames)件\n"
             + "左右反転 \(invertYaw) 上下反転 \(invertPitch) ボタン \(useButtons)\n"
             + changes.lines.joined(separator: "\n")
+            + (previousLog.isEmpty ? "" : "\n\n===== 前回の起動 =====\n" + previousLog)
     }
+
+    var hasPreviousLog: Bool { !previousLog.isEmpty }
+
+    /// アプリを閉じてもログが残るようにする
+    func saveLog() { if !changes.lines.isEmpty { UserDefaults.standard.set(changes.lines.suffix(800).joined(separator: "\n"), forKey: "lastLog") } }
 
     private func advance(after s: Double, to step: LearnStep) {
         DispatchQueue.main.asyncAfter(deadline: .now() + s) { [weak self] in
@@ -218,7 +225,7 @@ final class Gimbal: NSObject, ObservableObject {
             case .none:
                 if f.commandSet == 0x04, f.command == 0x1C, let type = f.payload.first, type != gimbalType {
                     gimbalType = type
-                    if type == HandleReport.om7Type { useButtons = true }
+                    if type == HandleReport.om7Type || UserDefaults.standard.object(forKey: "useButtons") == nil { useButtons = true }
                 }
                 if let now = button?.isPressed(f) {
                     if now, !wasPressed, Date().timeIntervalSince(lastPress) > 0.3 {
@@ -269,8 +276,8 @@ final class Gimbal: NSObject, ObservableObject {
         let now = Date().timeIntervalSinceReferenceDate
         guard trackingEnabled else { return }
         guard let offset else {
-            // 一瞬の見失いでは急に止めず、減速しながら同じ向きに動かす
-            if Date().timeIntervalSince(lastAim) < 0.8 {
+            // 見失ってもすぐには止めず、居場所を見込んで動かす
+            if Date().timeIntervalSince(lastAim) < 1.8 {
                 drive(yaw: yawAxis.coast(time: now), pitch: pitchAxis.coast(time: now))
             } else {
                 target = (0, 0)
@@ -279,7 +286,7 @@ final class Gimbal: NSObject, ObservableObject {
             }
             return
         }
-        if Date().timeIntervalSince(lastAim) > 1 { yawAxis.reset(); pitchAxis.reset() }
+        if Date().timeIntervalSince(lastAim) > 1.8 { yawAxis.reset(); pitchAxis.reset() }
         lastAim = Date()
         aimCount += 1
         let yaw = yawAxis.update(error: Double(offset.x * fov.width), time: now)
@@ -291,10 +298,10 @@ final class Gimbal: NSObject, ObservableObject {
                 directionChecked = true
                 note("首振りの向きを確認")
             case .wrong:
-                trackingEnabled = false
-                note("向きが逆とみて停止")
-                notice = "首振りの向きが逆のようなので追尾を止めました。設定の「首振りテスト」で確かめてください"
-                return
+                // 速く動く相手でも離れることがあるので、止めずに知らせるだけにする
+                directionChecked = true
+                note("向きが逆の疑い")
+                notice = "追尾で相手から離れていくときは、設定の「首振りテスト」で向きを確かめてください"
             }
         }
         let gap = Date().timeIntervalSince(lastTrackNote)

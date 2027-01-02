@@ -64,10 +64,11 @@ struct CameraScreen: View {
             camera.renderer.assist = assist
             camera.renderer.onAspect = { aspect = $0 }
             camera.onTrack = { gimbal.aim($0, fov: $1) }
+            camera.onLog = { gimbal.note($0) }
             gimbal.onWheel = { camera.zoomStep($0) }
             gimbal.onZoomDrive = { camera.zoomDrive($0) }
             gimbal.onPress = { cycleLens() }
-            gimbal.onRecordButton = { camera.toggleRecording() }
+            gimbal.onRecordButton = { camera.pressRecordButton(.gimbal) }
             gimbal.onTrigger = {
                 guard gimbal.canSend else { return }
                 gimbal.trackingEnabled.toggle()
@@ -77,6 +78,7 @@ struct CameraScreen: View {
         }
         .onChange(of: assist) { _, v in camera.renderer.assist = v }
         .onChange(of: gimbal.trackingEnabled) { _, on in if !on { camera.stopTracking() } }
+        .onChange(of: camera.warmNote) { _, text in gimbal.note(text.replacingOccurrences(of: "\n", with: " / ")) }
         .onChange(of: camera.trackNote) { old, now in
             // 数字だけの変化は記録しない
             if now.prefix(5) != old.prefix(5) { gimbal.note("追尾状態 " + now) }
@@ -93,6 +95,7 @@ struct CameraScreen: View {
                 // 録画中にアプリを離れても、ファイルを閉じ終えるまで動かす
                 let task = UIApplication.shared.beginBackgroundTask()
                 camera.stop()
+                gimbal.saveLog()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 8) { UIApplication.shared.endBackgroundTask(task) }
             }
         }

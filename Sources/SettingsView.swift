@@ -10,6 +10,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var importing = false
     @AppStorage("warmLenses") private var warmLenses = true
+    @AppStorage("fastPreview") private var fastPreview = true
     @AppStorage("lensCycle") private var lensCycle = CameraScreen.defaultCycle
     @State private var lutName: String?
     @State private var lutError: String?
@@ -26,6 +27,7 @@ struct SettingsView: View {
             .navigationTitle("設定")
             .onChange(of: warmLenses) { camera.refreshWarm() }
             .onChange(of: lensCycle) { camera.refreshWarm() }
+            .onChange(of: fastPreview) { camera.refreshWarm() }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完了") { dismiss() } } }
             .fileImporter(isPresented: $importing, allowedContentTypes: [UTType(filenameExtension: "cube") ?? .data, .data]) { load($0) }
@@ -69,6 +71,7 @@ struct SettingsView: View {
 
     private var monitorSection: some View {
         Section {
+            Toggle("表示の遅れを減らす", isOn: $fastPreview).disabled(camera.isRecording)
             Toggle("ゼブラ（白飛びの警告）", isOn: $assist.zebra)
             if assist.zebra {
                 Picker("ゼブラの明るさ", selection: $assist.zebraLevel) {
@@ -84,7 +87,7 @@ struct SettingsView: View {
             Picker("アナモルフィック", selection: $assist.squeeze) {
                 ForEach([1.0, 1.33, 1.55, 2.0], id: \.self) { Text($0 == 1 ? "なし" : String(format: "%.2f×", $0)).tag($0) }
             }
-        } header: { Text("モニター") } footer: { Text("表示だけに掛かり、録画した映像は変わりません。") }
+        } header: { Text("モニター") } footer: { Text("「表示の遅れを減らす」は、収録の2倍の速さでカメラを動かし、録画には1コマおきに残します。シャッターは遅くできる限度が半分になるため、暗い場所ではノイズが増えます。30fps以下で、カメラが対応している形式のときだけ働きます。ほかの項目は表示だけに掛かります。") }
     }
 
     private var guideSection: some View {
@@ -114,14 +117,14 @@ struct SettingsView: View {
                 LabeledContent("受信", value: "\(gimbal.byteCount)バイト / 解析 \(gimbal.frameCount)件")
                 if let type = gimbal.gimbalType { LabeledContent("機種番号", value: String(format: "0x%02X", type)) }
                 learning
-                Toggle("録画ボタンを使う", isOn: $gimbal.useButtons)
+                Toggle("録画ボタンを使う（2回で録画、録画中は1回で写真）", isOn: $gimbal.useButtons)
                 Button("首振りテスト（1秒だけ右へ）") { gimbal.nudge() }.disabled(!gimbal.canSend)
                 Button("首振りテスト（1秒だけ上へ）") { gimbal.nudge(up: true) }.disabled(!gimbal.canSend)
                 Toggle("被写体を追尾", isOn: $gimbal.trackingEnabled).disabled(!gimbal.canSend)
                 Toggle("左右を反転", isOn: $gimbal.invertYaw)
                 Toggle("上下を反転", isOn: $gimbal.invertPitch)
             }
-            if gimbal.hasLog {
+            if gimbal.hasLog || gimbal.hasPreviousLog {
                 ShareLink("受信ログを共有", item: gimbal.logText)
             }
         } header: { Text("Osmo Mobile 7P") } footer: {
