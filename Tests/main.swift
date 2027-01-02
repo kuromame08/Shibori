@@ -129,6 +129,13 @@ check(can?.misses == 5, "隠れたら見失いと判定")
 var back = false
 for _ in 0..<6 where can?.update(scene(250, 80, light: 20)) != nil { back = true }
 check(back && abs((can?.x ?? 0) - 250) <= 3, "離れた場所に出てきても見つけ直す")
+var leaving = newCan()
+var left = true
+for i in 1...45 {
+    let score = leaving?.update(scene(100 - i * 4, 90))
+    if i > 30, score != nil { left = false }
+}
+check(left, "画面の外へ出たら、端を追い続けない")
 var growing = newCan()
 var grew = true
 for i in 1...20 where growing?.update(scene(100, 90, size: 1 + Double(i) * 0.03)) == nil { grew = false }
@@ -200,6 +207,15 @@ for frame in [1.0 / 60, 0.04, 0.1] {
         check(hidden.peak < 0.3 && hidden.late < 0.15, "1秒隠れても追い続ける（間隔\(frame)秒・遅れ\(d)秒・速度\(g)倍）")
     }
 }
+
+var stall = StallGuard()
+_ = stall.report(-13.8, time: 0)
+for _ in 0..<25 { stall.push(-50, seconds: 0.04) }
+check(stall.report(-13.8, time: 1) && stall.stops(-20, time: 1.1) && !stall.stops(20, time: 1.2) && stall.blocked == 0, "限界に当たったら押し続けない")
+for _ in 0..<25 { stall.push(30, seconds: 0.04) }
+check(!stall.report(14, time: 2), "動けていれば止めない")
+for _ in 0..<25 { stall.push(3, seconds: 0.04) }
+check(!stall.report(14, time: 3), "ゆっくりした命令では判定しない")
 
 var button = RecordButton()
 check(button.press(.gimbalOnce, recording: false, time: 10) == .photo && button.press(.gimbalTwice, recording: false, time: 12) == .startRecording, "1回で写真、2回で録画開始")
