@@ -146,7 +146,7 @@ func simulate(_ subject: (Double) -> Double, delay: Double, gain: Double, frame:
         past.append((subject(t), angle))
         if t >= nextFrame {
             let p = past[max(0, past.count - 1 - Int(delay / 2 / dt))]
-            commands.append((t + delay / 2, hidden(t) ? control.coast(time: t) : control.update(error: p.0 - p.1, time: t)))
+            commands.append((t + delay / 2, hidden(t) ? control.coast(time: t) : control.update(error: p.0 - p.1, time: t, captured: t - delay / 2)))
             nextFrame += frame
         }
         while commands.count > 1, commands[1].0 <= t { commands.removeFirst() }
@@ -234,7 +234,7 @@ for (d, l, r) in [(0.12, 0.1, 1.0), (0.3, 0.15, 0.6), (0.9, 0.5, 1.2), (0.2, 0.1
 }
 check(Response.fit(record(delay: 0.1, lag: 0.1, ratio: 0, command: wiggle)) == nil, "動かなければ測定失敗にする")
 for (d, g) in [(0.7, 1.0), (1.2, 1.0), (1.2, 0.6)] {
-    let slow = Response(delay: d, lag: 0.15, ratio: g)
+    let slow = Response(delay: d / 2, lag: 0.15, ratio: g)
     let walk = simulate({ $0 > 0.5 ? 12 : 0 }, delay: d, gain: g, response: slow)
     check(walk.peak < 0.35 && walk.late < 0.15, "反応の遅い首でも、測った値を使えば揺れない（遅れ\(d)秒・速さ\(g)倍）")
 }
