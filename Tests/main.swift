@@ -138,9 +138,37 @@ for i in 1...45 {
 check(left, "画面の外へ出たら、端を追い続けない")
 var wideCan = newCan()
 wideCan?.magnify(0.5, width: 320, height: 180)
-let wideHit = wideCan?.locate(scene(138, 94, light: 15, size: 0.5))
-check(wideHit != nil && abs((wideHit?.x ?? 0) * 320 - 138) <= 2 && abs((wideHit?.y ?? 0) * 180 - 94) <= 2, "レンズを替えてずれても位置を合わせる")
-check(wideCan?.locate(scene(138, 94, size: 0.5, visible: false)) == nil, "いなければ位置を合わせない")
+let wideHit = wideCan?.locate(scene(136, 92, light: 4, size: 0.5), aligned: false)
+check(wideHit != nil && abs((wideHit?.x ?? 0) * 320 - 136) <= 2 && abs((wideHit?.y ?? 0) * 180 - 92) <= 2, "レンズを替えてずれても位置を合わせる")
+check(wideCan?.locate(scene(138, 94, size: 0.5, visible: false), aligned: false) == nil, "いなければ位置を合わせない")
+/// 景色のどこを、どの広さで見ているかを決めて映像を作る
+func landscape(_ cx: Double, _ cy: Double, _ width: Double, seed: Double = 0, gain: Double = 1) -> TrackImage {
+    var g = TrackImage(width: 180, height: 320)
+    for y in 0..<320 {
+        for x in 0..<180 {
+            let u = cx + (Double(x) + 0.5 - 90) / 180 * width, v = cy + (Double(y) + 0.5 - 160) / 180 * width
+            var light = 40 * sin(u * 7.1 + seed) * cos(v * 5.3 + seed * 2) + 25 * sin(u * 17 + v * 13 + seed * 3)
+            light += 20 * sin(u * 41 - v * 29 + seed) + (sin(u * 11 + seed) * sin(v * 9 - seed) > 0.4 ? 30 : 0)
+            g.luma.append(UInt8(min(max(125 + light * gain, 0), 255)))
+            g.cb.append(128)
+            g.cr.append(128)
+        }
+    }
+    return g
+}
+for ratio in [0.52, 0.26] {
+    let wideView = landscape(0.5, 0.5, 1, gain: 0.8), teleView = landscape(0.58, 0.44, ratio)
+    let hit = LensAlign.find(tele: teleView, in: wideView, ratio: ratio, reach: 0.25)
+    let down = -0.06 * 180 / 320
+    check((hit?.score ?? 0) > 0.8 && abs((hit?.dx ?? 9) - 0.08) < 0.015 && abs((hit?.dy ?? 9) - down) < 0.015, "レンズの位置の違いを合わせる（\(ratio)倍）")
+}
+var elsewhere = TrackImage(width: 180, height: 320)
+for y in 0..<320 { for x in 0..<180 {
+    elsewhere.luma.append(UInt8((x / 12 * 7919 + y / 12 * 104729) % 97 * 2 + 30))
+    elsewhere.cb.append(128)
+    elsewhere.cr.append(128)
+} }
+check((LensAlign.find(tele: elsewhere, in: landscape(0.5, 0.5, 1), ratio: 0.4, reach: 0.2)?.score ?? 0) < 0.75, "別の景色には合わせない")
 let tiny = AnalysisZoom.choose(width: 0.04, height: 0.05, dx: 0.01, dy: 0.01, limit: 4)
 check(abs(tiny - 4) < 1e-9 && AnalysisZoom.choose(width: 0.3, height: 0.3, dx: 0, dy: 0, limit: 4) == 1
       && abs(AnalysisZoom.choose(width: 0.04, height: 0.05, dx: 0.2, dy: 0, limit: 4) - 1.5) < 1e-9
