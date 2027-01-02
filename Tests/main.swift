@@ -136,6 +136,15 @@ for i in 1...45 {
     if i > 30, score != nil { left = false }
 }
 check(left, "画面の外へ出たら、端を追い続けない")
+var wideCan = newCan()
+wideCan?.magnify(0.5, width: 320, height: 180)
+let wideHit = wideCan?.locate(scene(138, 94, light: 15, size: 0.5))
+check(wideHit != nil && abs((wideHit?.x ?? 0) * 320 - 138) <= 2 && abs((wideHit?.y ?? 0) * 180 - 94) <= 2, "レンズを替えてずれても位置を合わせる")
+check(wideCan?.locate(scene(138, 94, size: 0.5, visible: false)) == nil, "いなければ位置を合わせない")
+let tiny = AnalysisZoom.choose(width: 0.04, height: 0.05, dx: 0.01, dy: 0.01, limit: 4)
+check(abs(tiny - 4) < 1e-9 && AnalysisZoom.choose(width: 0.3, height: 0.3, dx: 0, dy: 0, limit: 4) == 1
+      && abs(AnalysisZoom.choose(width: 0.04, height: 0.05, dx: 0.2, dy: 0, limit: 4) - 1.5) < 1e-9
+      && AnalysisZoom.choose(width: 0.04, height: 0.05, dx: 0, dy: 0, limit: 2) == 2, "小さい相手だけを拡大して解析する")
 var growing = newCan()
 var grew = true
 for i in 1...20 where growing?.update(scene(100, 90, size: 1 + Double(i) * 0.03)) == nil { grew = false }
