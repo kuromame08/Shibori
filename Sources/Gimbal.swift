@@ -21,7 +21,7 @@ final class Gimbal: NSObject, ObservableObject {
     private let previousLog = UserDefaults.standard.string(forKey: "lastLog") ?? ""
     private var lastTrackNote = Date.distantPast
     @Published private(set) var hasLog = false
-    @Published var trackingEnabled = false { didSet { if !trackingEnabled { halt() } else { resetAxes(); direction.reset() } } }
+    @Published var trackingEnabled = false { didSet { if !trackingEnabled { halt() } else { resetAxes(); direction.reset(); yawStall = StallGuard(); pitchStall = StallGuard() } } }
     @Published var invertYaw = UserDefaults.standard.bool(forKey: "invertYaw") { didSet { UserDefaults.standard.set(invertYaw, forKey: "invertYaw"); directionChecked = false } }
     @Published var invertPitch = UserDefaults.standard.bool(forKey: "invertPitch") { didSet { UserDefaults.standard.set(invertPitch, forKey: "invertPitch"); directionChecked = false } }
 
@@ -72,6 +72,8 @@ final class Gimbal: NSObject, ObservableObject {
     private var measureSwing = 12.0          // 測るときの速さ（度/秒）
     private var yawAxis = AxisController()
     private var pitchAxis = AxisController()
+    private var yawStall = StallGuard()
+    private var pitchStall = StallGuard()
     private var outbox: [Data] = []          // 送りかけの命令
     private var inFlight = false
     private var sent = 0
@@ -207,7 +209,7 @@ final class Gimbal: NSObject, ObservableObject {
 
     var logText: String {
         let type = gimbalType.map { String(format: "0x%02X", $0) } ?? "不明"
-        return "Shibori 0.6.0 / 機種 \(type) / 受信 \(totals.bytes)バイト \(totals.frames)件 / 破損 \(parser.badFrames)件\n"
+        return "Shibori 0.7.0 / 機種 \(type) / 受信 \(totals.bytes)バイト \(totals.frames)件 / 破損 \(parser.badFrames)件\n"
             + "左右反転 \(invertYaw) 上下反転 \(invertPitch) ボタン \(useButtons) "
             + (response.map { String(format: "反応 %.2f+%.2f秒 %.2f倍\n", $0.delay, $0.lag, $0.ratio) } ?? "反応は未測定\n")
             + changes.lines.joined(separator: "\n")
@@ -234,6 +236,9 @@ final class Gimbal: NSObject, ObservableObject {
                 note(String(format: "7Pの向き 左右%.1f 上下%.1f 送信%d 見送り%d", h.yaw, h.pitch, sent, skipped))
                 sent = 0
                 skipped = 0
+                let now = Date().timeIntervalSinceReferenceDate
+                if yawStall.report(h.yaw, time: now) { note("左右はこれ以上動けない") }
+                if pitchStall.report(h.pitch, time: now) { note("上下はこれ以上動けない") }
             }
             changes.add(f, phase: "\(learnStep)", time: Date().timeIntervalSince(launched))
             switch learnStep {
@@ -327,8 +332,11 @@ final class Gimbal: NSObject, ObservableObject {
         if Date().timeIntervalSince(lastAim) > 1.8 { resetAxes() }
         lastAim = Date()
         aimCount += 1
-        let yaw = yawAxis.update(error: Double(offset.x * fov.width), time: now, captured: captured)
-        let pitch = pitchAxis.update(error: Double(offset.y * fov.height), time: now, captured: captured)
+        var yaw = yawAxis.update(error: Double(offset.x * fov.width), time: now, captured: captured)
+        var pitch = pitchAxis.update(error: Double(offset.y * fov.height), time: now, captured: captured)
+        // 限界に当たっている向きには押し続けず、計算も積み上げない
+        if yawStall.stops(yaw, time: now) { yaw = 0; yawAxis = AxisController(maxSpeed: 90, response: response) }
+        if pitchStall.stops(pitch, time: now) { pitch = 0; pitchAxis = AxisController(maxSpeed: 50, response: response) }
         if !directionChecked {
             switch direction.check(error: Double(hypot(offset.x, offset.y)), moving: yaw != 0 || pitch != 0, time: now) {
             case .watching: break
@@ -448,6 +456,8 @@ final class Gimbal: NSObject, ObservableObject {
         guard outbox.isEmpty, !inFlight else { skipped += 1; flush(); return }
         sequence &+= 1
         sent += 1
+        yawStall.push(yaw * (invertYaw ? -1 : 1), seconds: 0.04)
+        pitchStall.push(pitch * (invertPitch ? -1 : 1), seconds: 0.04)
         let bytes = DUML.speed(yaw: yaw, pitch: pitch, sequence: sequence)
         let type: CBCharacteristicWriteType = writer.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
         let limit = max(20, peripheral.maximumWriteValueLength(for: type))

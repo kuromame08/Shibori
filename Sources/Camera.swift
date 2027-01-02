@@ -248,6 +248,9 @@ final class Camera: NSObject, ObservableObject {
     private var anchor: (buffer: CVPixelBuffer, image: TrackImage, box: CGRect)?
     private var lastFocal = 0.0
     private var settleUntil: Date?
+    private var zoomedAt = Date.distantPast
+    private var chosenAt = Date.distantPast
+    private static let smallest: CGFloat = 0.008   // 画面に対する面積
     private var lostAt: Date?
     private var lastReport = Date.distantPast
     private var reportCount = 0
@@ -423,9 +426,10 @@ final class Camera: NSObject, ObservableObject {
         next.commitConfiguration()
         var usable = complete && settle(list, s)
         if let m = next as? AVCaptureMultiCamSession {
-            if m.hardwareCost > 1 || m.systemPressureCost > 1 { usable = false }
+            if m.hardwareCost > 1 || m.systemPressureCost > 2.5 { usable = false }
+            // 熱と電力の負荷は1を超えると長くは続かないが、熱くなれば coolDown で待機中のカメラを止める
             if !usable {
-                buildIssue += complete ? String(format: " %d台%@負荷%.2f/%.2f", devices.count, fast ? "倍速" : "", m.hardwareCost, m.systemPressureCost)
+                buildIssue += complete ? String(format: " %d台%@負荷%.3f/%.2f", devices.count, fast ? "倍速" : "", m.hardwareCost, m.systemPressureCost)
                     : " \(devices.count)台\(fast ? "倍速" : "")対応形式なし"
             }
         }
@@ -1385,6 +1389,8 @@ final class Camera: NSObject, ObservableObject {
         }
         let wide = CGFloat(CVPixelBufferGetWidth(buffer)) / CGFloat(CVPixelBufferGetHeight(buffer))
         let w: CGFloat = wide > 1 ? 0.10 : 0.17, h = w * wide * 1.3
+        // 小さすぎる範囲は目印にならないので、まわりも含めて覚える
+        if let h = hit, !person, h.width * h.height < Self.smallest { hit = nil; target = CGPoint(x: h.midX, y: h.midY) }
         let around = CGRect(x: target.x - w / 2, y: target.y - h / 2, width: w, height: h)
         let box = (hit ?? around).intersection(Self.unit)
         guard !box.isNull, box.width > 0.01, box.height > 0.01 else { return }
@@ -1392,6 +1398,7 @@ final class Camera: NSObject, ObservableObject {
         lastBox = box
         lastSeen = Date()
         frameTurn = 0
+        chosenAt = Date()
         following = true
         lostAt = nil
         anchor = nil
@@ -1427,7 +1434,7 @@ final class Camera: NSObject, ObservableObject {
             lastFocal = focal
         }
         guard following, let image = grayImage(buffer) else { return }
-        if lastFocal > 0, abs(focal / lastFocal - 1) > 0.001 { rescale(focal / lastFocal, image) }
+        if lastFocal > 0, abs(focal / lastFocal - 1) > 0.001 { zoomedAt = Date(); rescale(focal / lastFocal, image) }
         lastFocal = focal
         frameTurn += 1
         if let until = settleUntil {
@@ -1439,7 +1446,18 @@ final class Camera: NSObject, ObservableObject {
             }
             settleUntil = nil
             let visible = lastBox.intersection(Self.unit)
-            if !visible.isNull, visible.width > 0.01, visible.height > 0.01 { seed(visible, image, newTemplate: true) }
+            if lastBox.width * lastBox.height < Self.smallest, Self.unit.contains(CGPoint(x: lastBox.midX, y: lastBox.midY)) {
+                // 望遠から広角へ替えると範囲が点のように小さくなるので、同じ場所で選び直す
+                record("小さくなったので選び直し")
+                beginTracking(.point(CGPoint(x: lastBox.midX, y: lastBox.midY)), buffer)
+            } else if !visible.isNull, visible.width > 0.01, visible.height > 0.01 {
+                seed(visible, image, newTemplate: true)
+            }
+        } else if !person, lastFocal > 0, Date().timeIntervalSince(zoomedAt) > 0.4, zoomedAt > chosenAt,
+                  lastBox.width * lastBox.height < Self.smallest * 0.6, Self.unit.contains(CGPoint(x: lastBox.midX, y: lastBox.midY)), lostAt == nil {
+            // ゆっくり広角へズームしたとき
+            record("小さくなったので選び直し")
+            beginTracking(.point(CGPoint(x: lastBox.midX, y: lastBox.midY)), buffer)
         }
         reportCount += 1
         let clock = Date().timeIntervalSinceReferenceDate
@@ -1529,6 +1547,11 @@ final class Camera: NSObject, ObservableObject {
                 } else { visionMisses += 1 }
             } catch { visionMisses = 99 }
             if visionMisses > 8 { tracker = nil }
+            // 画面の端に張り付いたら、相手はもう外へ出ている
+            if let v = vision, !CGRect(x: 0.03, y: 0.03, width: 0.94, height: 0.94).contains(CGPoint(x: v.midX, y: v.midY)) {
+                vision = nil
+                tracker = nil
+            }
         }
         if let v = vision, let l = look {
             if distance(v, CGPoint(x: l.midX, y: l.midY)) < 0.12 { return v }

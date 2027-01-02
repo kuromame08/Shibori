@@ -474,7 +474,7 @@ struct AxisController {
     mutating func coast(time: Double) -> Double {
         let dt = advance(time)
         guard let s = subject else { return 0 }
-        velocity *= pow(0.5, dt)
+        velocity *= pow(0.25, dt)
         subject = s + velocity * dt
         return steer(dt)
     }
@@ -711,10 +711,16 @@ struct TemplateTracker {
             let now = score(recent, image, cx, cy, s)
             return usesOriginal ? max(now, score(original, image, cx, cy, s)) : now
         }
+        // 半分以上が画面の外にある場所は選ばない。端の何もない所を追い続けてしまうため。
+        func visible(_ cx: Double, _ cy: Double, _ s: Double) -> Bool {
+            let w = halfWidth * s, h = halfHeight * s
+            let inX = min(cx + w, Double(image.width)) - max(cx - w, 0), inY = min(cy + h, Double(image.height)) - max(cy - h, 0)
+            return inX > 0 && inY > 0 && inX * inY > w * h * 4 * 0.5
+        }
         var best: (score: Float, x: Double, y: Double, scale: Double) = (-1, x, y, scale)
         func search(_ cx: Double, _ cy: Double, _ r: Double, _ step: Double, _ s: Double) {
             for ny in stride(from: cy - r, through: cy + r, by: step) where ny >= 0 && ny < Double(image.height) {
-                for nx in stride(from: cx - r, through: cx + r, by: step) where nx >= 0 && nx < Double(image.width) {
+                for nx in stride(from: cx - r, through: cx + r, by: step) where nx >= 0 && nx < Double(image.width) && visible(nx, ny, s) {
                     let v = rate(nx, ny, s)
                     if v > best.score { best = (v, nx, ny, s) }
                 }
@@ -910,6 +916,36 @@ struct RecordButton {
     mutating func settle(time: Double) -> Bool {
         guard waiting, time - lastPhone >= Self.window - 0.05 else { return false }
         waiting = false
+        return true
+    }
+}
+
+// MARK: - 首の限界
+
+/// 動ける限界に当たった首へ命令を送り続けないための見張り。
+struct StallGuard {
+    private var pushed = 0.0             // 前の報告から、命令で動いたはずの角度
+    private var last: Double?
+    private(set) var blocked = 0.0       // 動けない向き。1か-1、なければ0
+    private var since = 0.0
+
+    mutating func push(_ speed: Double, seconds: Double) { pushed += speed * seconds }
+
+    /// 7Pが知らせてきた実際の向き（度）。動けなくなったと分かったときだけ true。
+    mutating func report(_ angle: Double, time: Double) -> Bool {
+        defer { last = angle; pushed = 0 }
+        guard let last, abs(pushed) > 8 else { return false }
+        let moved = (angle - last + 540).truncatingRemainder(dividingBy: 360) - 180
+        guard abs(moved) < 1 else { return false }
+        blocked = pushed > 0 ? 1 : -1
+        since = time
+        return true
+    }
+
+    /// 動けない向きへの命令なら true。逆向きの命令が来るか、少し経てば解く。
+    mutating func stops(_ speed: Double, time: Double) -> Bool {
+        guard blocked != 0 else { return false }
+        if speed * blocked < 0 || time - since > 4 { blocked = 0; return false }
         return true
     }
 }
