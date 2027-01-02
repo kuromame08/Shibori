@@ -766,9 +766,11 @@ struct TemplateTracker {
     }
 
     /// レンズを替えた直後に、覚えた見た目と一番近い場所（0...1）を見込みの位置のまわりから探す。
-    /// カメラどうしの位置や明るさの違いがあるので、甘めに判定する。
-    func locate(_ image: TrackImage) -> (x: Double, y: Double, score: Float)? {
-        let small = min(halfWidth, halfHeight) * scale, reach = max(halfWidth, halfHeight) * scale * 2 + 8
+    /// 似ているだけの別の場所へ動かないよう、厳しめに判定する。
+    /// aligned は映像全体で位置を合わせた後かどうか。その場合は、相手の奥行きによる小さなずれだけを直す。
+    func locate(_ image: TrackImage, aligned: Bool) -> (x: Double, y: Double, score: Float)? {
+        let small = min(halfWidth, halfHeight) * scale
+        let reach = max(halfWidth, halfHeight) * scale * (aligned ? 0.5 : 1) + 4
         var best: (score: Float, x: Double, y: Double) = (-1, x, y)
         func search(_ cx: Double, _ cy: Double, _ r: Double, _ step: Double) {
             for s in [scale * 0.85, scale, scale * 1.18] {
@@ -783,7 +785,7 @@ struct TemplateTracker {
         let step = max(2, small / 4)
         search(x, y, reach, step)
         search(best.x, best.y, step, 1)
-        guard best.score > 0.45 else { return nil }
+        guard best.score > 0.72 else { return nil }
         return (best.x / Double(image.width), best.y / Double(image.height), best.score)
     }
 
@@ -982,5 +984,93 @@ enum AnalysisZoom {
         // 相手が拡大した範囲の外へ出ないようにする
         let inside = 0.3 / max(abs(dx), abs(dy), 0.001)
         return min(max(min(fit, inside), 1), max(limit, 1))
+    }
+}
+
+// MARK: - レンズどうしの位置合わせ
+
+/// 望遠の映像全体が、広角の映像のどこに写っているかを探す。
+/// 背景も手がかりになるので、追っている範囲だけで探すより確実に合う。
+enum LensAlign {
+    struct Hit: Equatable { var dx: Double; var dy: Double; var score: Double }
+
+    private struct Patch {
+        var width: Int, height: Int
+        var values: [Float]
+    }
+
+    /// 明るさを平均しながら縮める
+    private static func shrink(_ image: TrackImage, _ width: Int, _ height: Int) -> Patch {
+        var out = [Float](repeating: 0, count: width * height)
+        for y in 0..<height {
+            let y0 = y * image.height / height, y1 = max(y0 + 1, (y + 1) * image.height / height)
+            for x in 0..<width {
+                let x0 = x * image.width / width, x1 = max(x0 + 1, (x + 1) * image.width / width)
+                var sum = 0
+                for v in y0..<y1 { for u in x0..<x1 { sum += Int(image.luma[v * image.width + u]) } }
+                out[y * width + x] = Float(sum) / Float((y1 - y0) * (x1 - x0))
+            }
+        }
+        return Patch(width: width, height: height, values: out)
+    }
+
+    private static func likeness(_ patch: [Float], _ power: Float, _ w: Int, _ h: Int, _ wide: Patch, _ x0: Int, _ y0: Int) -> Double {
+        var sum: Float = 0, square: Float = 0, cross: Float = 0
+        for y in 0..<h {
+            let row = (y0 + y) * wide.width + x0, line = y * w
+            for x in 0..<w {
+                let b = wide.values[row + x]
+                sum += b
+                square += b * b
+                cross += patch[line + x] * b
+            }
+        }
+        let spread = square - sum * sum / Float(w * h)
+        guard spread > 1, power > 1 else { return -1 }
+        return Double(cross / (spread * power).squareRoot())
+    }
+
+    /// ratio は広角に対する望遠の画角の割合（1未満）。dx, dy は広角の画面での、望遠の中心の位置ずれ（0...1）。
+    static func find(tele: TrackImage, in wide: TrackImage, ratio: Double, reach: Double) -> Hit? {
+        guard ratio < 0.95, ratio > 0.05, tele.width > 20, wide.width > 20,
+              tele.luma.count == tele.width * tele.height, wide.luma.count == wide.width * wide.height else { return nil }
+        let long = Double(max(wide.width, wide.height))
+        var best = Hit(dx: 0, dy: 0, score: -2)
+        var bestScale = 1.0
+        // 粗く全体を探してから、細かく合わせる
+        for (level, size) in [40.0, 96.0].enumerated() {
+            var found = Hit(dx: 0, dy: 0, score: -2), foundScale = 1.0
+            for s in level == 0 ? [0.94, 1, 1.06] : [bestScale] {
+                let k = ratio * s, q = min(1, size / (long * k))
+                let small = shrink(wide, max(8, Int((Double(wide.width) * q).rounded())), max(8, Int((Double(wide.height) * q).rounded())))
+                let w = min(small.width, max(6, Int((Double(small.width) * k).rounded())))
+                let h = min(small.height, max(6, Int((Double(small.height) * k).rounded())))
+                var patch = shrink(tele, w, h).values
+                let mean = patch.reduce(0, +) / Float(patch.count)
+                for i in patch.indices { patch[i] -= mean }
+                let power = patch.reduce(0) { $0 + $1 * $1 }
+                // reach は短辺に対する割合。上下左右とも同じ角度だけ探す
+                let radius = reach * Double(min(small.width, small.height))
+                let cx = Int((best.dx * Double(small.width)).rounded()), cy = Int((best.dy * Double(small.height)).rounded())
+                let r = level == 0 ? Int(radius) + 1 : 3
+                let left = (small.width - w) / 2, top = (small.height - h) / 2
+                for dy in (cy - r)...(cy + r) {
+                    let y0 = top + dy
+                    guard y0 >= 0, y0 + h <= small.height else { continue }
+                    for dx in (cx - r)...(cx + r) {
+                        let x0 = left + dx
+                        guard x0 >= 0, x0 + w <= small.width else { continue }
+                        let v = likeness(patch, power, w, h, small, x0, y0)
+                        if v > found.score {
+                            found = Hit(dx: Double(dx) / Double(small.width), dy: Double(dy) / Double(small.height), score: v)
+                            foundScale = s
+                        }
+                    }
+                }
+            }
+            best = found
+            bestScale = foundScale
+        }
+        return best.score > -2 ? best : nil
     }
 }

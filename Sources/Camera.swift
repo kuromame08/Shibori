@@ -250,6 +250,8 @@ final class Camera: NSObject, ObservableObject {
     private var anchor: (buffer: CVPixelBuffer, image: TrackImage, box: CGRect)?
     private var lastFocal = 0.0
     private var settleUntil: Date?
+    private var lastImage: TrackImage?       // 最後に解析した映像
+    private var before: (image: TrackImage, ratio: Double)?   // レンズを替える直前の映像と、そこからの画角の変化
     private var candidate: Choice?           // 引き金を引いたら追う相手
     private var wantsCandidate = false
     private var candidateTried = Date.distantPast
@@ -1259,12 +1261,38 @@ final class Camera: NSObject, ObservableObject {
         anchor = nil
         lostAt = nil
         settleUntil = nil
+        lastImage = nil
+        before = nil
         crop = 1
     }
 
     private func record(_ text: String) { DispatchQueue.main.async { self.onLog?(text) } }
 
     private static func center(_ r: CGRect) -> PersonPicker.Box { .init(x: r.midX, y: r.midY, width: r.width, height: r.height) }
+
+    /// 切り替える前の映像全体を今の映像と照らし合わせ、カメラの位置の違いによるずれを直す。合ったら true。
+    private func alignLenses(_ image: TrackImage) -> Bool {
+        guard let old = before else { return false }
+        before = nil
+        let toWide = old.ratio < 1
+        let ratio = toWide ? old.ratio : 1 / old.ratio
+        let wideFocal = toWide ? lastFocal : lastFocal / old.ratio
+        // 近い相手ほど大きくずれるので、6度ぶんまで探す
+        let reach = min(0.35, 6 / FieldOfView.degrees(millimeters: wideFocal).short)
+        guard let hit = LensAlign.find(tele: toWide ? old.image : image, in: toWide ? image : old.image, ratio: ratio, reach: reach) else {
+            record(String(format: "レンズの位置合わせ 対象外 %.2f倍", old.ratio))
+            return false
+        }
+        let good = hit.score > 0.75
+        record(String(format: "レンズの位置合わせ ずれ%.3f,%.3f 似かた%.2f %@", hit.dx, hit.dy, hit.score, good ? "採用" : "不採用"))
+        guard good else { return false }
+        // 広角にしたときは相手もずれたぶん動き、望遠にしたときは逆向きに、倍率のぶん大きく動く
+        let k = toWide ? 1.0 : -old.ratio
+        let x = CGFloat(hit.dx * k), y = CGFloat(hit.dy * k)
+        lastBox = lastBox.offsetBy(dx: x, dy: y)
+        template?.move(toX: Double(lastBox.midX), y: Double(lastBox.midY), in: image)
+        return true
+    }
 
     /// 目印にならないほど小さい範囲を、同じ場所で広げる。
     private func enlarged(_ b: CGRect) -> CGRect {
@@ -1292,6 +1320,7 @@ final class Camera: NSObject, ObservableObject {
             return
         }
         record(String(format: "画角が%.2f倍に変化", m))
+        before = lastImage.map { ($0, (before?.ratio ?? 1) * m) }
         confirmed = Date()
         if !person { settleUntil = Date().addingTimeInterval(0.5); return }
         let visible = lastBox.intersection(Self.unit)
@@ -1548,6 +1577,7 @@ final class Camera: NSObject, ObservableObject {
         if lastFocal > 0, abs(focal / lastFocal - 1) > 0.001 { zoomedAt = Date(); rescale(focal / lastFocal, image, sameLens: abs(log(lens / max(lastLens, 1))) < 0.1) }
         lastFocal = focal
         lastLens = lens
+        if settleUntil == nil { lastImage = image }
         frameTurn += 1
         if let until = settleUntil {
             // レンズを替えた直後は明るさとピントが落ち着かないので、少し待ってから覚え直す
@@ -1558,11 +1588,12 @@ final class Camera: NSObject, ObservableObject {
             }
             settleUntil = nil
             // カメラどうしの位置の違いで相手がずれて映るので、覚えた見た目で位置を合わせる
-            if let hit = template?.locate(image) {
+            let aligned = alignLenses(image)
+            if let hit = template?.locate(image, aligned: aligned) {
                 record(String(format: "切り替え後の位置合わせ %.2f,%.2f → %.2f,%.2f 似かた%.2f", lastBox.midX, lastBox.midY, hit.x, hit.y, hit.score))
                 lastBox = CGRect(x: CGFloat(hit.x) - lastBox.width / 2, y: CGFloat(hit.y) - lastBox.height / 2, width: lastBox.width, height: lastBox.height)
             } else {
-                record("切り替え後に同じ見た目が見つからない")
+                record("相手の見た目での微調整はなし")
             }
             lastBox = enlarged(lastBox)
             let visible = lastBox.intersection(Self.unit)
