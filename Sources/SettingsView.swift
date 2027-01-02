@@ -117,7 +117,13 @@ struct SettingsView: View {
                 LabeledContent("受信", value: "\(gimbal.byteCount)バイト / 解析 \(gimbal.frameCount)件")
                 if let type = gimbal.gimbalType { LabeledContent("機種番号", value: String(format: "0x%02X", type)) }
                 learning
-                Toggle("録画ボタンを使う（2回で録画、録画中は1回で写真）", isOn: $gimbal.useButtons)
+                Toggle("録画ボタンを使う（1回で写真、2回で録画開始）", isOn: $gimbal.useButtons)
+                Button(gimbal.measuring ? "測っています…" : gimbal.response == nil ? "7Pの反応を測る（約8秒）" : "7Pの反応を測り直す（約8秒）") {
+                    camera.track(at: CGPoint(x: 0.5, y: 0.5))
+                    gimbal.measure()
+                }.disabled(!gimbal.canSend || gimbal.measuring || gimbal.trackingEnabled)
+                Text(gimbal.measureResult ?? "動かない物を画面の中央に映し、7Pを机などに固定して押してください。首が左右に少し動きます。追尾の揺れを防ぐために使います。")
+                    .font(.footnote).foregroundStyle(.secondary)
                 Button("首振りテスト（1秒だけ右へ）") { gimbal.nudge() }.disabled(!gimbal.canSend)
                 Button("首振りテスト（1秒だけ上へ）") { gimbal.nudge(up: true) }.disabled(!gimbal.canSend)
                 Toggle("被写体を追尾", isOn: $gimbal.trackingEnabled).disabled(!gimbal.canSend)

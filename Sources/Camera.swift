@@ -197,6 +197,7 @@ final class Camera: NSObject, ObservableObject {
     private var wantsRunning = false
     private var warmBlocked = false
     private var fastBlocked = false
+    private var buildIssue = ""              // 同時起動できなかった理由
     private var coolUntil = Date.distantPast
     private var active = RecordSettings()
     private var wanted: [ExposureParam: Double] = [:]
@@ -340,6 +341,7 @@ final class Camera: NSObject, ObservableObject {
         }
         let allowed = UserDefaults.standard.object(forKey: "warmLenses") as? Bool ?? true
         let fast = (UserDefaults.standard.object(forKey: "fastPreview") as? Bool ?? true) && !fastBlocked && Date() > coolUntil && s.rate.fps <= 30
+        buildIssue = ""
         var built: (AVCaptureSession, [Feed], AVCaptureAudioDataOutput)?
         if allowed, !warmBlocked, Date() > coolUntil, devices.count > 1, AVCaptureMultiCamSession.isMultiCamSupported {
             let sets = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInUltraWideCamera, .builtInWideAngleCamera, .builtInTelephotoCamera],
@@ -399,12 +401,20 @@ final class Camera: NSObject, ObservableObject {
             // 接続で形式が変わることがあるので、もう一度合わせる
             guard tune(device, s, multi: multi, fast: fast) else { break }
             f.doubled = fast
+            // 実際に使うコマ数を伝えると、同時起動の負荷が軽く見積もられる
+            if multi { f.input.videoMinFrameDurationOverride = s.rate.sensorDuration(fast) }
             list.append(f)
         }
         let complete = list.count == devices.count
         next.commitConfiguration()
         var usable = complete && settle(list, s)
-        if let m = next as? AVCaptureMultiCamSession, m.hardwareCost > 1 || m.systemPressureCost > 1 { usable = false }
+        if let m = next as? AVCaptureMultiCamSession {
+            if m.hardwareCost > 1 || m.systemPressureCost > 1 { usable = false }
+            if !usable {
+                buildIssue += complete ? String(format: " %d台%@負荷%.2f/%.2f", devices.count, fast ? "倍速" : "", m.hardwareCost, m.systemPressureCost)
+                    : " \(devices.count)台\(fast ? "倍速" : "")対応形式なし"
+            }
+        }
         guard usable else {
             next.beginConfiguration()
             next.outputs.forEach { next.removeOutput($0) }
@@ -534,6 +544,9 @@ final class Camera: NSObject, ObservableObject {
             text = "今の収録形式では、複数のカメラを同時に起動できません。4K・30fps以下のHEVCを試してください"
         }
         let speed = feed.map { f in String(format: "カメラは毎秒%.0fコマで動作中", active.rate.fps * (f.doubled ? 2 : 1)) } ?? ""
+        let form = "\(active.resolution.rawValue) \(active.rate.label)fps \(active.codec.short) \(active.color.rawValue)"
+        let detail = form + " カメラ\(feeds.count)台" + buildIssue
+        DispatchQueue.main.async { self.onLog?("カメラ構成 " + detail) }
         let note = [text, speed].filter { !$0.isEmpty }.joined(separator: "\n")
         DispatchQueue.main.async { self.warmNote = note }
     }
@@ -1004,14 +1017,18 @@ final class Camera: NSObject, ObservableObject {
         }
     }
 
-    /// ジンバルの録画ボタンやiPhoneの音量ボタン。2回で録画開始、録画中は1回で写真。止めるのは画面だけ。
-    func pressRecordButton(_ source: RecordButton.Source) {
-        switch button.press(source, recording: isRecording, time: Date().timeIntervalSinceReferenceDate) {
+    /// ジンバルの録画ボタンやiPhoneの音量ボタン。1回で写真、2回で録画開始。止めるのは画面だけ。
+    func pressRecordButton(_ kind: RecordButton.Press) {
+        switch button.press(kind, recording: isRecording, time: Date().timeIntervalSinceReferenceDate) {
         case .none: break
         case .startRecording:
             lastToggle = Date()
             queue.async { if self.configured, !self.recording { self.beginRecording() } }
         case .photo: takePhoto()
+        case .wait:
+            DispatchQueue.main.asyncAfter(deadline: .now() + RecordButton.window) {
+                if self.button.settle(time: Date().timeIntervalSinceReferenceDate) { self.takePhoto() }
+            }
         }
     }
 
@@ -1232,17 +1249,30 @@ final class Camera: NSObject, ObservableObject {
         let upper = VNDetectHumanRectanglesRequest()
         upper.upperBodyOnly = true
         try? handler.perform([upper])
-        let found = (upper.results ?? []).filter { $0.confidence > 0.3 }.map { flip($0.boundingBox) }
+        let found = (upper.results ?? []).filter { $0.confidence > 0.2 }.map { flip($0.boundingBox) }
         guard found.isEmpty, thorough else { return found }
         let whole = VNDetectHumanRectanglesRequest()
         whole.upperBodyOnly = false
         let faces = VNDetectFaceRectanglesRequest()
-        try? handler.perform([whole, faces])
+        let poses = VNDetectHumanBodyPoseRequest()
+        try? handler.perform([whole, faces, poses])
         // 上半身にあたる範囲へ直す
         var bodies: [CGRect] = []
         for seen in whole.results ?? [] {
             let r = flip(seen.boundingBox)
             bodies.append(CGRect(x: r.minX, y: r.minY, width: r.width, height: r.height / 2))
+        }
+        if !bodies.isEmpty { return bodies }
+        // 体の一部が隠れていても、関節の位置から上半身の範囲を見積もる
+        for seen in poses.results ?? [] {
+            guard let joints = try? seen.recognizedPoints(.all) else { continue }
+            let upperJoints: [VNHumanBodyPoseObservation.JointName] = [.nose, .neck, .leftShoulder, .rightShoulder, .leftElbow, .rightElbow, .leftHip, .rightHip]
+            let points = upperJoints.compactMap { joints[$0] }.filter { $0.confidence > 0.3 }.map { $0.location }
+            guard points.count >= 3 else { continue }
+            let xs = points.map { $0.x }, ys = points.map { $0.y }
+            let box = CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
+            let wide = box.insetBy(dx: -box.width * 0.15 - 0.01, dy: -box.height * 0.15 - 0.01)
+            bodies.append(flip(wide))
         }
         if !bodies.isEmpty { return bodies }
         for seen in faces.results ?? [] {
@@ -1340,7 +1370,7 @@ final class Camera: NSObject, ObservableObject {
         var crowd = 0
         if person {
             // 人は毎コマ検出し、位置と服の色から本人を選ぶ
-            let humans = people(in: buffer, thorough: missing > 0.2 && frameTurn % 4 == 0)
+            let humans = people(in: buffer, thorough: Date().timeIntervalSince(confirmed) > 0.15 && frameTurn % 3 == 0)
             crowd = humans.count
             let boxes = humans.map(Self.center)
             if let i = picker?.pick(boxes, looks: boxes.map { PersonPicker.look(image, $0) }, time: clock) {

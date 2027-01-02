@@ -183,6 +183,8 @@ struct HandleReport: Equatable {
     static let om7Type: UInt8 = 0x6A
     static let om7pType: UInt8 = 0x69
     var record: Bool
+    /// 録画ボタンの2回押し。7Pが自分で判定し、1回押しとは別の信号で送ってくる。
+    var recordTwice: Bool
     var trigger: Bool
     /// 引き金の2度押しや長押し。ジンバル自身が処理する。
     var triggerGesture: Bool
@@ -192,6 +194,7 @@ struct HandleReport: Equatable {
         guard Self.matches(f) else { return nil }
         let b4 = f.payload[4], b5 = f.payload[5], b6 = f.payload[6]
         record = b6 & 0x08 != 0
+        recordTwice = b6 & 0x10 != 0
         trigger = b4 & 0x10 != 0
         triggerGesture = b4 & 0x60 != 0
         let teleEvent = b4 & 0x80 != 0, wideEvent = b5 & 0x04 != 0
@@ -425,54 +428,150 @@ struct ChangeLog {
 
 /// 1軸ぶんの首振り制御。映像と通信の遅れを見込み、相手の動く速さを推定して先回りする。
 struct AxisController {
-    var maxSpeed = 90.0                    // 度/秒
+    private let maxSpeed: Double           // 度/秒
     private let acceleration = 200.0       // 度/秒^2
-    private let gain = 0.61
-    private let delay = 0.37               // 命令してから映像に表れるまでの見込み（秒）
+    private let delay: Double              // 命令してから映像に表れるまで（秒）
+    private let ratio: Double              // 命令した速さに対する、実際の速さ
+    private let measured: Bool
     private var angle = 0.0                // 命令の積み上げから求めた首の向き
     private var history: [(time: Double, angle: Double)] = []
     private var subject: Double?
     private var velocity = 0.0
-    private(set) var command = 0.0
+    private var command = 0.0
+    /// 揺れが続いたときに下げる効き具合
+    private(set) var care = 1.0
+    private var side = 0
+    private var turns: [Double] = []
 
-    init(maxSpeed: Double = 90) { self.maxSpeed = maxSpeed }
-
-    mutating func reset() { self = AxisController(maxSpeed: maxSpeed) }
+    /// response は測った反応。まだなら控えめな見込みを使う。
+    init(maxSpeed: Double = 90, response: Response? = nil) {
+        self.maxSpeed = maxSpeed
+        delay = min(max(response?.total ?? 0.35, 0.12), 1.8)
+        ratio = min(max(response?.ratio ?? 1, 0.3), 2.5)
+        measured = response != nil
+    }
 
     /// error は画面中央からのずれ（度）。次に出す速度（度/秒）を返す。
     mutating func update(error: Double, time: Double) -> Double {
-        let dt = min(max(time - (history.last?.time ?? time - 0.04), 0.005), 0.2)
-        angle += command * dt
-        history.append((time, angle))
-        while history.count > 2, history[1].time <= time - delay { history.removeFirst() }
+        if !measured { watch(error, time) }
+        let dt = advance(time)
         // 今見えている映像は少し前のものなので、そのときの首の向きと合わせる
         let seen = history[0].angle + error
-        let pace = min(dt / 0.04, 1.5)
+        let pace = min(dt / 0.04, 1.5), quick = min(0.37 / delay, 1.3)
         let predicted = (subject ?? seen) + velocity * dt
         let miss = seen - predicted
-        subject = predicted + min(0.67 * pace, 0.9) * miss
-        velocity = min(max(velocity + 0.174 * pace * pace * miss / dt, -maxSpeed), maxSpeed)
+        subject = predicted + min(0.67 * pace * quick, 0.9) * miss
+        let push = 0.174 * pace * pace * quick * quick
+        velocity = min(max(velocity + push * miss / dt, -maxSpeed), maxSpeed)
         return steer(dt)
-    }
-
-    private mutating func steer(_ dt: Double) -> Double {
-        let ahead = (subject ?? angle) + velocity * delay - angle
-        let want = min(max(velocity + gain * ahead, -maxSpeed), maxSpeed)
-        let limit = acceleration * dt
-        command += min(max(want - command, -limit), limit)
-        return abs(command) > 0.6 ? command : 0
     }
 
     /// 見えない間も、最後に見た位置と速さから居場所を見込んで動かす
     mutating func coast(time: Double) -> Double {
-        let dt = min(max(time - (history.last?.time ?? time), 0), 0.2)
-        angle += command * dt
-        history.append((time, angle))
+        let dt = advance(time)
         guard let s = subject else { return 0 }
         velocity *= pow(0.5, dt)
         subject = s + velocity * dt
         return steer(dt)
     }
+
+    private mutating func advance(_ time: Double) -> Double {
+        let dt = min(max(time - (history.last?.time ?? time - 0.04), 0.005), 0.2)
+        angle += command * dt
+        history.append((time, angle))
+        while history.count > 2, history[1].time <= time - delay { history.removeFirst() }
+        return dt
+    }
+
+    private mutating func steer(_ dt: Double) -> Double {
+        let ahead = (subject ?? angle) + velocity * delay * care - angle
+        let gain = measured ? min(0.35 / delay, 1.6) : min(0.23 / delay, 1.1) * care
+        let want = min(max(velocity * care + gain * ahead, -maxSpeed), maxSpeed)
+        let limit = acceleration * dt
+        command += min(max(want - command, -limit), limit)
+        return abs(command) > 0.6 ? command / ratio : 0
+    }
+
+    /// 中央をまたいで左右に大きく振れるのをくり返したら、効きを弱める。
+    private mutating func watch(_ error: Double, _ time: Double) {
+        let now = error > 4 ? 1 : error < -4 ? -1 : 0
+        guard now != 0, now != side else { return }
+        if side != 0 { turns = turns.filter { time - $0 < 7 } + [time] }
+        side = now
+        if turns.count >= 3 {
+            care = max(0.5, care * 0.7)
+            turns = []
+        }
+    }
+}
+
+/// 命令した首振りが、映像にいつ・どれだけ表れるか
+struct Response: Codable, Equatable {
+    var delay: Double    // 動き始めるまで（秒）
+    var lag: Double      // 速さが乗るまで（秒）
+    var ratio: Double    // 命令した速さに対する、実際の速さ。負なら向きが逆。
+    var total: Double { delay + lag }
+
+    struct Sample { var time: Double; var command: Double; var angle: Double }
+
+    /// 止まった物を見ながら首を振った記録から求める。angle は首の向き（度）。
+    static func fit(_ samples: [Sample]) -> Response? {
+        guard let start = samples.first?.time, let end = samples.last?.time, samples.count > 40, end - start > 4 else { return nil }
+        let dt = 0.02
+        let count = Int((end - start) / dt) + 1
+        var commands = [Double](repeating: 0, count: count)
+        var i = 0
+        for k in 0..<count {
+            let t = start + Double(k) * dt
+            while i + 1 < samples.count, samples[i + 1].time <= t { i += 1 }
+            commands[k] = samples[i].command
+        }
+        let n = Double(samples.count)
+        let meanY = samples.reduce(0) { $0 + $1.angle } / n
+        var best: (error: Double, value: Response)?
+        for lag in [0.02, 0.08, 0.15, 0.25, 0.4, 0.6, 0.9, 1.3] {
+            // 遅れなしの動きを1回だけ計算し、遅れは時間をずらして調べる
+            var path = [Double](repeating: 0, count: count)
+            var speed = 0.0, sum = 0.0
+            for k in 0..<count {
+                speed += (commands[k] - speed) * min(dt / lag, 1)
+                sum += speed * dt
+                path[k] = sum
+            }
+            for step in 0...80 {
+                let delay = Double(step) * 0.02
+                var sx = 0.0, sxx = 0.0, sxy = 0.0, syy = 0.0
+                for s in samples {
+                    let k = Int((s.time - start - delay) / dt)
+                    let x = k < 0 ? 0 : path[min(k, count - 1)]
+                    let y = s.angle - meanY
+                    sx += x; sxx += x * x; sxy += x * y; syy += y * y
+                }
+                let spread = sxx - sx * sx / n
+                guard spread > 1 else { continue }
+                let slope = sxy / spread
+                let error = (max(syy - slope * sxy, 0) / n).squareRoot()
+                if error < (best?.error ?? .infinity) { best = (error, Response(delay: delay, lag: lag, ratio: slope)) }
+            }
+        }
+        guard let best, abs(best.value.ratio) > 0.2, abs(best.value.ratio) < 4, best.error < 1.5 else { return nil }
+        return best.value
+    }
+}
+
+/// 7Pが1秒ごとに送ってくる、カメラの向き（度）
+func gimbalHeading(_ p: [UInt8]) -> (yaw: Double, pitch: Double)? {
+    guard p.count >= 40 else { return nil }
+    func number(_ at: Int) -> Double {
+        let bits = UInt32(p[at]) | UInt32(p[at + 1]) << 8 | UInt32(p[at + 2]) << 16 | UInt32(p[at + 3]) << 24
+        return Double(Float(bitPattern: bits))
+    }
+    let w = number(24), x = number(28), y = number(32), z = number(36)
+    let size = w * w + x * x + y * y + z * z
+    guard size.isFinite, abs(size - 1) < 0.05 else { return nil }
+    let yaw = atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+    let pitch = asin(min(max(2 * (w * y - z * x), -1), 1))
+    return (yaw * 180 / .pi, pitch * 180 / .pi)
 }
 
 enum FieldOfView {
@@ -763,24 +862,42 @@ struct PersonPicker {
 
 // MARK: - 録画ボタン
 
-/// 2回続けて押すと録画開始、録画中は1回で写真。録画はこのボタンでは止まらない。
+/// 1回押すと写真、2回で録画開始。録画はこのボタンでは止まらず、録画中は何回押しても写真になる。
 struct RecordButton {
-    enum Source: Hashable { case gimbal, phone }
-    enum Action { case none, startRecording, photo }
+    enum Press { case gimbalOnce, gimbalTwice, phone }
+    /// wait は、2回目が来なければ写真を撮る
+    enum Action { case none, startRecording, photo, wait }
 
-    private var last: [Source: Double] = [:]
+    private var lastGimbal = -10.0
+    private var lastPhone = -10.0
     private var started = -10.0
+    private var waiting = false
+    static let window = 0.45
 
-    mutating func press(_ source: Source, recording: Bool, time: Double) -> Action {
-        // ジンバルのボタンは、音量ボタンとしても同時に届くことがある
-        let echo = last.contains { $0.key != source && time - $0.value < 0.2 }
-        let gap = time - (last[source] ?? -10)
-        last[source] = time
-        // 始めた直後の押しすぎは無視する
-        if time - started < 0.7 { return .none }
-        if recording { return echo ? .none : .photo }
-        guard gap < 0.6 else { return .none }
+    mutating func press(_ kind: Press, recording: Bool, time: Double) -> Action {
+        switch kind {
+        case .gimbalOnce, .gimbalTwice:
+            lastGimbal = time
+            // 同じ操作が音量ボタンとして先に届いていたら、そちらは取り消す
+            waiting = false
+            if time - started < 0.7 { return .none }
+            if recording || kind == .gimbalOnce { return .photo }
+        case .phone:
+            if time - lastGimbal < 0.7 || time - started < 0.7 { return .none }
+            if recording { return .photo }
+            let gap = time - lastPhone
+            lastPhone = time
+            guard waiting, gap < Self.window else { waiting = true; return .wait }
+            waiting = false
+        }
         started = time
         return .startRecording
+    }
+
+    /// 2回目が来なかったので写真を撮るべきなら true
+    mutating func settle(time: Double) -> Bool {
+        guard waiting, time - lastPhone >= Self.window - 0.05 else { return false }
+        waiting = false
+        return true
     }
 }

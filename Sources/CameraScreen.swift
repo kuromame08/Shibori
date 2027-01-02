@@ -68,7 +68,7 @@ struct CameraScreen: View {
             gimbal.onWheel = { camera.zoomStep($0) }
             gimbal.onZoomDrive = { camera.zoomDrive($0) }
             gimbal.onPress = { cycleLens() }
-            gimbal.onRecordButton = { camera.pressRecordButton(.gimbal) }
+            gimbal.onRecordButton = { camera.pressRecordButton($0 ? .gimbalTwice : .gimbalOnce) }
             gimbal.onTrigger = {
                 guard gimbal.canSend else { return }
                 gimbal.trackingEnabled.toggle()
@@ -77,6 +77,7 @@ struct CameraScreen: View {
             }
         }
         .onChange(of: assist) { _, v in camera.renderer.assist = v }
+        .onChange(of: gimbal.measuring) { _, on in if !on { camera.stopTracking() } }
         .onChange(of: gimbal.trackingEnabled) { _, on in if !on { camera.stopTracking() } }
         .onChange(of: camera.warmNote) { _, text in gimbal.note(text.replacingOccurrences(of: "\n", with: " / ")) }
         .onChange(of: camera.trackNote) { old, now in

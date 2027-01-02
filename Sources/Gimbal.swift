@@ -21,7 +21,7 @@ final class Gimbal: NSObject, ObservableObject {
     private let previousLog = UserDefaults.standard.string(forKey: "lastLog") ?? ""
     private var lastTrackNote = Date.distantPast
     @Published private(set) var hasLog = false
-    @Published var trackingEnabled = false { didSet { if !trackingEnabled { halt() } else { yawAxis.reset(); pitchAxis.reset(); direction.reset() } } }
+    @Published var trackingEnabled = false { didSet { if !trackingEnabled { halt() } else { resetAxes(); direction.reset() } } }
     @Published var invertYaw = UserDefaults.standard.bool(forKey: "invertYaw") { didSet { UserDefaults.standard.set(invertYaw, forKey: "invertYaw"); directionChecked = false } }
     @Published var invertPitch = UserDefaults.standard.bool(forKey: "invertPitch") { didSet { UserDefaults.standard.set(invertPitch, forKey: "invertPitch"); directionChecked = false } }
 
@@ -35,7 +35,8 @@ final class Gimbal: NSObject, ObservableObject {
     var onZoomDrive: ((Int) -> Void)?
     /// ホイールを押し込んだとき
     var onPress: (() -> Void)?
-    var onRecordButton: (() -> Void)?
+    /// 引数は、2回押しなら true
+    var onRecordButton: ((Bool) -> Void)?
     var onTrigger: (() -> Void)?
     /// 検算の合うデータを受信できたときだけ命令を送る。
     var canSend: Bool { status == .connected && frameCount > 0 && writer != nil }
@@ -61,8 +62,19 @@ final class Gimbal: NSObject, ObservableObject {
     private var lastHandle: HandleReport?
     private var direction = DirectionGuard()
     private var directionChecked = UserDefaults.standard.bool(forKey: "directionChecked") { didSet { UserDefaults.standard.set(directionChecked, forKey: "directionChecked") } }
-    private var yawAxis = AxisController(maxSpeed: 90)
-    private var pitchAxis = AxisController(maxSpeed: 50)
+    /// 測った反応
+    @Published private(set) var response: Response?
+    @Published private(set) var measuring = false
+    @Published private(set) var measureResult: String?
+    private var samples: [Response.Sample] = []
+    private var measureTimer: Timer?
+    private var measureSwing = 12.0          // 測るときの速さ（度/秒）
+    private var yawAxis = AxisController()
+    private var pitchAxis = AxisController()
+    private var outbox: [Data] = []          // 送りかけの命令
+    private var inFlight = false
+    private var sent = 0
+    private var skipped = 0
     private var aimCount = 0
     private static let service = CBUUID(string: "FFF0")
 
@@ -70,6 +82,7 @@ final class Gimbal: NSObject, ObservableObject {
         super.init()
         if let d = UserDefaults.standard.data(forKey: "button") { button = try? JSONDecoder().decode(ButtonMapping.self, from: d) }
         if let d = UserDefaults.standard.data(forKey: "trigger") { learnedTrigger = try? JSONDecoder().decode(ButtonMapping.self, from: d) }
+        if let d = UserDefaults.standard.data(forKey: "response") { response = try? JSONDecoder().decode(Response.self, from: d) }
         if let d = UserDefaults.standard.data(forKey: "wheel") { mapping = try? JSONDecoder().decode(WheelMapping.self, from: d) }
     }
 
@@ -98,6 +111,8 @@ final class Gimbal: NSObject, ObservableObject {
         sendTimer = nil
         peripheral = nil
         writer = nil
+        outbox = []
+        inFlight = false
         parser = DUMLParser()
         totals = (0, 0)
         frameCount = 0
@@ -191,7 +206,7 @@ final class Gimbal: NSObject, ObservableObject {
 
     var logText: String {
         let type = gimbalType.map { String(format: "0x%02X", $0) } ?? "不明"
-        return "Shibori 0.4.0 / 機種 \(type) / 受信 \(totals.bytes)バイト \(totals.frames)件 / 破損 \(parser.badFrames)件\n"
+        return "Shibori 0.5.0 / 機種 \(type) / 受信 \(totals.bytes)バイト \(totals.frames)件 / 破損 \(parser.badFrames)件\n"
             + "左右反転 \(invertYaw) 上下反転 \(invertPitch) ボタン \(useButtons)\n"
             + changes.lines.joined(separator: "\n")
             + (previousLog.isEmpty ? "" : "\n\n===== 前回の起動 =====\n" + previousLog)
@@ -213,6 +228,11 @@ final class Gimbal: NSObject, ObservableObject {
         totals.bytes += data.count
         for f in parser.feed([UInt8](data)) {
             totals.frames += 1
+            if f.commandSet == 0x04, f.command == 0x05, trackingEnabled || measuring, let h = gimbalHeading(f.payload) {
+                note(String(format: "7Pの向き 左右%.1f 上下%.1f 送信%d 見送り%d", h.yaw, h.pitch, sent, skipped))
+                sent = 0
+                skipped = 0
+            }
             changes.add(f, phase: "\(learnStep)", time: Date().timeIntervalSince(launched))
             switch learnStep {
             case .pause: break
@@ -237,8 +257,15 @@ final class Gimbal: NSObject, ObservableObject {
                 if let now = trigger?.isPressed(f) {
                     if now, !triggerDown, Date().timeIntervalSince(lastTrigger) > 0.6 {
                         lastTrigger = Date()
-                        note("引き金")
-                        onTrigger?()
+                        // 2回引くと7Pが正面へ向き直すので、終わるのを待ってから追い始める
+                        let twice = HandleReport(f)?.triggerGesture == true
+                        note(twice ? "引き金2回" : "引き金")
+                        if twice, !trackingEnabled {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                                guard let self, !self.trackingEnabled else { return }
+                                self.onTrigger?()
+                            }
+                        } else { onTrigger?() }
                     }
                     triggerDown = now
                 }
@@ -258,7 +285,8 @@ final class Gimbal: NSObject, ObservableObject {
     private func handle(_ r: HandleReport) {
         let last = lastHandle
         lastHandle = r
-        if r.record, last?.record != true { onRecordButton?() }
+        if r.recordTwice, last?.recordTwice != true { onRecordButton?(true) }
+        else if r.record, last?.record != true { onRecordButton?(false) }
         guard mapping == nil, r.zoom != last?.zoom, let zoom = r.zoom else { return }
         switch zoom {
         case .teleHold: onZoomDrive?(1)
@@ -274,6 +302,15 @@ final class Gimbal: NSObject, ObservableObject {
     /// 追尾のずれ（画面の大きさを1とする）と画角（度）を受け取る。nilは見失い。
     func aim(_ offset: CGPoint?, fov: CGSize) {
         let now = Date().timeIntervalSinceReferenceDate
+        if measuring {
+            // 首が右へ向くと、止まっている物は画面の左へ動く
+            if let offset {
+                // 望遠では画面から外れないよう、小さく振る
+                if samples.isEmpty { measureSwing = min(12, Double(fov.width) / 4) }
+                samples.append(.init(time: now, command: target.yaw * (invertYaw ? -1 : 1), angle: -Double(offset.x * fov.width)))
+            }
+            return
+        }
         guard trackingEnabled else { return }
         guard let offset else {
             // 見失ってもすぐには止めず、居場所を見込んで動かす
@@ -281,12 +318,11 @@ final class Gimbal: NSObject, ObservableObject {
                 drive(yaw: yawAxis.coast(time: now), pitch: pitchAxis.coast(time: now))
             } else {
                 target = (0, 0)
-                yawAxis.reset()
-                pitchAxis.reset()
+                resetAxes()
             }
             return
         }
-        if Date().timeIntervalSince(lastAim) > 1.8 { yawAxis.reset(); pitchAxis.reset() }
+        if Date().timeIntervalSince(lastAim) > 1.8 { resetAxes() }
         lastAim = Date()
         aimCount += 1
         let yaw = yawAxis.update(error: Double(offset.x * fov.width), time: now)
@@ -321,6 +357,57 @@ final class Gimbal: NSObject, ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.halt() }
     }
 
+    private func resetAxes() {
+        yawAxis = AxisController(maxSpeed: 90, response: response)
+        pitchAxis = AxisController(maxSpeed: 50, response: response)
+    }
+
+    /// 止まった物を映したまま左右に少し振り、反応の遅れと速さを測る。
+    func measure() {
+        guard canSend, !measuring else { return }
+        trackingEnabled = false
+        samples = []
+        measureResult = nil
+        measuring = true
+        note("反応の測定開始")
+        let start = Date()
+        measureTimer = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            let t = Date().timeIntervalSince(start)
+            if t > 8.5 || !self.canSend { timer.invalidate(); self.finishMeasuring(); return }
+            let swing = self.measureSwing
+            self.drive(yaw: t < 1 ? 0 : t < 2 ? swing : t < 4.5 ? 0 : t < 5.5 ? -swing : 0, pitch: 0)
+        }
+    }
+
+    private func finishMeasuring() {
+        halt()
+        measuring = false
+        let data = samples
+        samples = []
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let found = Response.fit(data)
+            DispatchQueue.main.async { self?.accept(found, count: data.count) }
+        }
+    }
+
+    private func accept(_ found: Response?, count: Int) {
+        guard var r = found else {
+            note("反応の測定失敗 \(count)件")
+            measureResult = "測れませんでした。模様のはっきりした動かない物を画面の中央に映して、もう一度試してください"
+            return
+        }
+        note(String(format: "反応の測定結果 遅れ%.2f秒 立ち上がり%.2f秒 速さ%.2f倍 %d件", r.delay, r.lag, r.ratio, count))
+        if r.ratio < 0 {
+            invertYaw.toggle()
+            r.ratio = -r.ratio
+            note("左右の向きを直した")
+        }
+        response = r
+        if let d = try? JSONEncoder().encode(r) { UserDefaults.standard.set(d, forKey: "response") }
+        measureResult = String(format: "遅れ %.2f秒、速さ %.0f%%。この値で追尾します", r.total, r.ratio * 100)
+    }
+
     private func drive(yaw: Double, pitch: Double) {
         guard canSend else { return }
         target = (invertYaw ? -yaw : yaw, invertPitch ? -pitch : pitch)
@@ -339,20 +426,33 @@ final class Gimbal: NSObject, ObservableObject {
 
     func halt() {
         target = (0, 0)
-        guard sendTimer != nil else { return }
-        sendTimer?.invalidate()
-        sendTimer = nil
-        for _ in 0..<3 { send(yaw: 0, pitch: 0) }
+        // tick が停止の命令をしばらく送ってから終わる
+        lastTarget = Date()
     }
 
     private func send(yaw: Double, pitch: Double) {
         guard canSend, let peripheral, let writer else { return }
+        // 前の命令を送り終えるまで次を作らない。溜めると古い命令が後から実行され、首が揺れる。
+        guard outbox.isEmpty, !inFlight else { skipped += 1; flush(); return }
         sequence &+= 1
+        sent += 1
         let bytes = DUML.speed(yaw: yaw, pitch: pitch, sequence: sequence)
         let type: CBCharacteristicWriteType = writer.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
         let limit = max(20, peripheral.maximumWriteValueLength(for: type))
         for start in stride(from: 0, to: bytes.count, by: limit) {
-            peripheral.writeValue(Data(bytes[start..<min(start + limit, bytes.count)]), for: writer, type: type)
+            outbox.append(Data(bytes[start..<min(start + limit, bytes.count)]))
+        }
+        flush()
+    }
+
+    private func flush() {
+        guard let peripheral, let writer else { outbox = []; return }
+        let quick = writer.properties.contains(.writeWithoutResponse)
+        while let next = outbox.first {
+            if quick { guard peripheral.canSendWriteWithoutResponse else { return } } else if inFlight { return }
+            outbox.removeFirst()
+            if !quick { inFlight = true }
+            peripheral.writeValue(next, for: writer, type: quick ? .withoutResponse : .withResponse)
         }
     }
 }
@@ -407,6 +507,17 @@ extension Gimbal: CBPeripheralDelegate {
             if isWriter || c.uuid == CBUUID(string: "FFF4"), c.properties.contains(.notify) { p.setNotifyValue(true, for: c) }
         }
         status = .connected
+        if let writer {
+            let quick = writer.properties.contains(.writeWithoutResponse)
+            note("送信方法 \(quick ? "応答なし" : "応答あり") 1回\(p.maximumWriteValueLength(for: quick ? .withoutResponse : .withResponse))バイト")
+        }
+    }
+
+    func peripheralIsReady(toSendWriteWithoutResponse p: CBPeripheral) { flush() }
+
+    func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
+        inFlight = false
+        flush()
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
