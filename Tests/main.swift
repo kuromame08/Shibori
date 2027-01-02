@@ -135,8 +135,8 @@ for i in 1...20 where growing?.update(scene(100, 90, size: 1 + Double(i) * 0.03)
 check(grew && (growing?.scale ?? 0) > 1.3, "近づいて大きくなっても追える")
 
 func simulate(_ subject: (Double) -> Double, delay: Double, gain: Double, frame: Double = 0.04,
-              hidden: (Double) -> Bool = { _ in false }) -> (peak: Double, late: Double) {
-    var control = AxisController()
+              response: Response? = nil, hidden: (Double) -> Bool = { _ in false }) -> (peak: Double, late: Double) {
+    var control = AxisController(response: response)
     let dt = 0.005, fov = 45.0
     var t = 0.0, angle = 0.0, speed = 0.0, nextFrame = 0.0
     var past: [(Double, Double)] = []
@@ -202,13 +202,45 @@ for frame in [1.0 / 60, 0.04, 0.1] {
 }
 
 var button = RecordButton()
-check(button.press(.gimbal, recording: false, time: 10) == .none && button.press(.gimbal, recording: false, time: 10.3) == .startRecording, "2回押しで録画開始")
-check(button.press(.gimbal, recording: true, time: 10.6) == .none && button.press(.gimbal, recording: true, time: 12) == .photo
-      && button.press(.gimbal, recording: true, time: 12.3) == .photo, "録画中は1回ごとに写真")
+check(button.press(.gimbalOnce, recording: false, time: 10) == .photo && button.press(.gimbalTwice, recording: false, time: 12) == .startRecording, "1回で写真、2回で録画開始")
+check(button.press(.gimbalTwice, recording: true, time: 14) == .photo && button.press(.gimbalOnce, recording: true, time: 14.3) == .photo, "録画中は何回押しても写真")
 button = RecordButton()
-check(button.press(.gimbal, recording: false, time: 10) == .none && button.press(.phone, recording: false, time: 10.05) == .none
-      && button.press(.gimbal, recording: false, time: 11) == .none, "1回押しでは始まらない")
-check(button.press(.gimbal, recording: true, time: 20) == .photo && button.press(.phone, recording: true, time: 20.05) == .none, "同じ1回が二重に届いても写真は1枚")
+check(button.press(.phone, recording: false, time: 10) == .wait && button.press(.phone, recording: false, time: 10.3) == .startRecording
+      && !button.settle(time: 10.45), "音量ボタンの2回押しで録画開始")
+check(button.press(.phone, recording: false, time: 20) == .wait && button.settle(time: 20.45), "音量ボタン1回は写真")
+check(button.press(.phone, recording: false, time: 30) == .wait && button.press(.gimbalOnce, recording: false, time: 30.2) == .photo
+      && !button.settle(time: 30.45) && button.press(.phone, recording: false, time: 30.5) == .none, "二重に届いても写真は1枚")
+check(HandleReport(handle(0x01, 0, 0x10))?.recordTwice == true && HandleReport(handle(0x01, 0, 0x10))?.record == false, "2回押しの信号")
+
+/// 首の反応をまねて、命令から向きを作る
+func record(delay: Double, lag: Double, ratio: Double, command: (Double) -> Double) -> [Response.Sample] {
+    var out: [Response.Sample] = []
+    var speed = 0.0, angle = 3.0, t = 0.0, next = 0.0
+    while t < 8.5 {
+        speed += (command(t - delay) * ratio - speed) * 0.005 / lag
+        angle += speed * 0.005
+        if t >= next {
+            out.append(.init(time: t, command: command(t), angle: angle + sin(t * 97) * 0.2))
+            next += 1.0 / 30
+        }
+        t += 0.005
+    }
+    return out
+}
+let wiggle: (Double) -> Double = { $0 < 1 ? 0 : $0 < 2 ? 12 : $0 < 4.5 ? 0 : $0 < 5.5 ? -12 : 0 }
+for (d, l, r) in [(0.12, 0.1, 1.0), (0.3, 0.15, 0.6), (0.9, 0.5, 1.2), (0.2, 0.1, -1.0)] {
+    let found = Response.fit(record(delay: d, lag: l, ratio: r, command: wiggle))
+    check(found != nil && abs((found?.total ?? 9) - d - l) < 0.12 && abs((found?.ratio ?? 9) - r) < 0.15, "反応の測定（遅れ\(d)秒・速さ\(r)倍）")
+}
+check(Response.fit(record(delay: 0.1, lag: 0.1, ratio: 0, command: wiggle)) == nil, "動かなければ測定失敗にする")
+for (d, g) in [(0.7, 1.0), (1.2, 1.0), (1.2, 0.6)] {
+    let slow = Response(delay: d, lag: 0.15, ratio: g)
+    let walk = simulate({ $0 > 0.5 ? 12 : 0 }, delay: d, gain: g, response: slow)
+    check(walk.peak < 0.35 && walk.late < 0.15, "反応の遅い首でも、測った値を使えば揺れない（遅れ\(d)秒・速さ\(g)倍）")
+}
+let pose: [UInt8] = [0x43, 0xf9, 0, 0, 2, 0, 0x86, 0, 0xa1, 0xff, 0, 1, 0x6b, 0xd7, 0x43, 0, 0x79, 0x42, 0, 0, 0xd3, 0, 0xd1, 3,
+                     0x09, 0xac, 0x32, 0x3f, 0x18, 0xf9, 0x34, 0xbf, 0x47, 0xe2, 0x2f, 0x3c, 0xbd, 0xb8, 0xe9, 0xbd, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+check(gimbalHeading(pose) != nil && gimbalHeading([1, 2]) == nil, "7Pの向きの読み取り")
 
 var direction = DirectionGuard()
 var verdict = DirectionGuard.Verdict.watching
