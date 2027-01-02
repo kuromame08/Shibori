@@ -134,7 +134,8 @@ var grew = true
 for i in 1...20 where growing?.update(scene(100, 90, size: 1 + Double(i) * 0.03)) == nil { grew = false }
 check(grew && (growing?.scale ?? 0) > 1.3, "近づいて大きくなっても追える")
 
-func simulate(_ subject: (Double) -> Double, delay: Double, gain: Double) -> (peak: Double, late: Double) {
+func simulate(_ subject: (Double) -> Double, delay: Double, gain: Double, frame: Double = 0.04,
+              hidden: (Double) -> Bool = { _ in false }) -> (peak: Double, late: Double) {
     var control = AxisController()
     let dt = 0.005, fov = 45.0
     var t = 0.0, angle = 0.0, speed = 0.0, nextFrame = 0.0
@@ -145,8 +146,8 @@ func simulate(_ subject: (Double) -> Double, delay: Double, gain: Double) -> (pe
         past.append((subject(t), angle))
         if t >= nextFrame {
             let p = past[max(0, past.count - 1 - Int(delay / 2 / dt))]
-            commands.append((t + delay / 2, control.update(error: p.0 - p.1, time: t)))
-            nextFrame += 0.04
+            commands.append((t + delay / 2, hidden(t) ? control.coast(time: t) : control.update(error: p.0 - p.1, time: t)))
+            nextFrame += frame
         }
         while commands.count > 1, commands[1].0 <= t { commands.removeFirst() }
         let goal = commands.first.map { $0.0 <= t ? $0.1 * gain : 0 } ?? 0
@@ -167,6 +168,47 @@ for (d, g) in [(0.2, 1.0), (0.3, 0.8), (0.3, 1.2), (0.45, 1.0)] {
 }
 let fov = FieldOfView.degrees(millimeters: 24)
 check(abs(fov.long - 73.7) < 0.5 && abs(fov.short - 45.7) < 0.5, "画角")
+
+func person(_ x: Double, _ y: Double = 0.5, _ w: Double = 0.12, _ h: Double = 0.3) -> PersonPicker.Box { .init(x: x, y: y, width: w, height: h) }
+func clothes(_ color: Int, _ light: Int) -> [Float] {
+    var v = [Float](repeating: 0, count: 72)
+    v[color] = 0.7; v[36] += 0.3; v[64 + light] = 0.8; v[64 + (light + 1) % 8] += 0.2
+    return v
+}
+let red = clothes(30, 3), blue = clothes(50, 2)
+var who = PersonPicker(person(0.3), look: red, time: 0)
+var right = true
+for i in 1...30 {   // 2人がすれ違う
+    let t = Double(i) / 30
+    if who.pick([person(0.7 - t * 0.4), person(0.3 + t * 0.4)], looks: [blue, red], time: t) != 1 { right = false }
+}
+check(right, "すれ違っても本人を追う")
+check(who.pick([person(0.68)], looks: [blue], time: 1.03) == nil || who.last.x > 0.6, "位置の更新")
+who = PersonPicker(person(0.5), look: red, time: 0)
+check(who.pick([], looks: [], time: 0.5) == nil && who.pick([person(0.9), person(0.1)], looks: [blue, red], time: 1.5) == 1, "隠れたあと、服の色で本人を見つけ直す")
+who = PersonPicker(person(0.55), look: red, time: 0)
+who.magnify(4)
+check(abs(who.last.x - 0.7) < 1e-9 && who.pick([person(0.72, 0.5, 0.45, 1.0)], looks: [blue], time: 0.1) == 0, "レンズを替えても追い続ける")
+let can0 = scene(100, 90)
+var lensCan = TemplateTracker(image: can0, centerX: 140.0 / 320, centerY: 0.5, width: 24.0 / 320, height: 36.0 / 180)
+lensCan?.magnify(2, width: 320, height: 180)
+check(abs((lensCan?.x ?? 0) - 120) < 1e-6 && abs((lensCan?.box(in: can0).width ?? 0) - 48.0 / 320) < 1e-9, "見た目の範囲も画角に合わせる")
+
+for frame in [1.0 / 60, 0.04, 0.1] {
+    for (d, g) in [(0.2, 1.0), (0.3, 0.8), (0.3, 1.2), (0.45, 1.0)] {
+        let hidden = simulate({ max(0, $0 - 0.5) * 15 }, delay: d, gain: g, frame: frame) { $0 > 3 && $0 < 4 }
+        check(hidden.peak < 0.3 && hidden.late < 0.15, "1秒隠れても追い続ける（間隔\(frame)秒・遅れ\(d)秒・速度\(g)倍）")
+    }
+}
+
+var button = RecordButton()
+check(button.press(.gimbal, recording: false, time: 10) == .none && button.press(.gimbal, recording: false, time: 10.3) == .startRecording, "2回押しで録画開始")
+check(button.press(.gimbal, recording: true, time: 10.6) == .none && button.press(.gimbal, recording: true, time: 12) == .photo
+      && button.press(.gimbal, recording: true, time: 12.3) == .photo, "録画中は1回ごとに写真")
+button = RecordButton()
+check(button.press(.gimbal, recording: false, time: 10) == .none && button.press(.phone, recording: false, time: 10.05) == .none
+      && button.press(.gimbal, recording: false, time: 11) == .none, "1回押しでは始まらない")
+check(button.press(.gimbal, recording: true, time: 20) == .photo && button.press(.phone, recording: true, time: 20.05) == .none, "同じ1回が二重に届いても写真は1枚")
 
 var direction = DirectionGuard()
 var verdict = DirectionGuard.Verdict.watching
